@@ -350,6 +350,41 @@ HAL_StatusTypeDef readVbus(float& vbus) {
 }
 
 /*
+ * Waits for VM to settle before the one boot reading.
+ * Why: a USB-PD trigger gives ~5 V first, then 15 V after negotiating.
+ * One early reading caught the 5 V and the 8-20 V check stopped the boot.
+ * Reads every 10 ms until VM stays above minVolts for 200 ms (timeout 3 s).
+ */
+HAL_StatusTypeDef waitForVbus(float minVolts, float& vbus) {
+	static constexpr uint32_t SETTLE_MS = 200;
+	static constexpr uint32_t TIMEOUT_MS = 3000;
+	uint32_t startMs = HAL_GetTick();
+	uint32_t aboveSinceMs = startMs;
+
+	while (true) {
+		HAL_IWDG_Refresh(&hiwdg);
+		if (readVbus(vbus) != HAL_OK) {
+			return HAL_ERROR;
+		}
+
+		uint32_t now = HAL_GetTick();
+		if (vbus < minVolts) {
+			aboveSinceMs = now;
+		}
+		else if (now - aboveSinceMs >= SETTLE_MS) {
+			return HAL_OK;
+		}
+
+		if (now-startMs >= TIMEOUT_MS) {
+			return HAL_TIMEOUT;
+		}
+
+		HAL_Delay(10);
+
+	}
+}
+
+/*
  * Measures each phase's current-sense reading at ZERO current, so later:
  *   real current = (reading - offset) x ~1.3 mA per count
  * Why: zero isn't exactly 2085 counts (amp error, AVDD 3.30 V vs ADC ref 3.24 V).
@@ -515,7 +550,10 @@ void app_main() {
 	}
 
 	float vbus = 0.0f;
-	if (readVbus(vbus) != HAL_OK) {
+	HAL_StatusTypeDef bootVbusStatus = waitForVbus(VBUS_MIN, vbus);
+	if (bootVbusStatus == HAL_ERROR) {
+		//HAL_TIMEOUT continues on purpose. The 8-20V check before calibration stops motor mode if VM
+		//never got above 8V
 		int len = snprintf(msg, sizeof(msg), "vbus read failed\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		while (true) {
@@ -645,8 +683,8 @@ void app_main() {
 	float dutyArray[3];
 	uint8_t failedReads = 0;
 	static constexpr uint8_t MAX_FAILED_READS = 20;
-	static constexpr float VQ = -1.0f;
-	static constexpr bool USE_VELOCITY_LOOP = true;
+	static constexpr float VQ = 1.0f;
+	static constexpr bool USE_VELOCITY_LOOP = false;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
 	float vq = 0.0f;
@@ -678,6 +716,10 @@ void app_main() {
 	static constexpr uint32_t PRINT_INTERVAL_MS = 20;  // 50 lines per second
 	uint32_t lastPrintMs = HAL_GetTick();
 
+	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
+	uint32_t lastBlinkMs = HAL_GetTick();
+
+
 	while (true)
 	{
 		if (faultLatched == true) {
@@ -685,6 +727,14 @@ void app_main() {
 		}
 
 		HAL_IWDG_Refresh(&hiwdg);
+
+		// Heartbeat: toggle D4 every BLINK_INTERVAL_MS without stopping the loop.
+		// (500 ms here vs 1000 ms in the blink loop. Fast blink = motor mode.)
+		uint32_t currentTime = HAL_GetTick();
+		if ((currentTime - lastBlinkMs) >= BLINK_INTERVAL_MS) {
+			lastBlinkMs = currentTime;
+			HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+		}
 
 		newTime = DWT->CYCCNT;
 		uint32_t elapsed = newTime-oldTime;

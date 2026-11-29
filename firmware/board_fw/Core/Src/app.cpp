@@ -11,6 +11,7 @@
 #include "spi.h"
 #include "iwdg.h"
 #include "adc.h"
+#include "fdcan.h"
 
 /*
  * Two flags shared between the nFAULT interrupt and the main code.
@@ -30,10 +31,13 @@ volatile bool faultLatched = false;  // set by the callback (or the level check)
 // Debug values for CubeIDE Live Expressions (only globals show up there)
 // dbgStage: 1 = drv ready, 2 = cal ok, 3 = running,
 //          -1 = cal failed (encoder read), -2 = cal failed (magnet status), -3 = encoder failed while running
-volatile int   dbgStage = 0;
+volatile int dbgStage = 0;
 volatile float dbgCalOffset = 0.0f;   // electrical offset found by calibrate()
 volatile float dbgAngle = 0.0f;       // mechanical angle (rad)
 volatile float dbgVel = 0.0f;         // velocity (rad/s)
+
+static constexpr uint32_t CAN_ID_HEARTBEAT = 0x701;
+static constexpr uint32_t CAN_ID_TEST_CMD = 0x201;   // NEW: laptop -> board test frame
 
 /*
  * Runs automatically when PB11 (DRV_FAULT = DRV8316 nFAULT) goes from high to low.
@@ -182,6 +186,12 @@ HAL_StatusTypeDef bootDriver(Drv8316& drv, MotorDriver& motor) {
  * 4. offset = electrical angle measured there -> save it with setCalibration
  * 5. 0 V on the motor until the control loop starts
  */
+volatile float dbgVbus = 0.0f;
+volatile int dbgEncStatus = -1;
+volatile int dbgCanRxStatus = -1;   // last pollCanRx() result: 0 = OK, 1 = ERROR
+volatile uint16_t dbgEncRaw = 0;
+volatile uint8_t  dbgEncMag = 0;
+
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
 	int len = 0;
 	char msg[128];
@@ -389,12 +399,105 @@ HAL_StatusTypeDef measureCurrentOffsets(float offsets[3]) {
 	return HAL_OK;
 }
 
+HAL_StatusTypeDef startCan() {
+	char msg[128];
+	int len = 0;
+
+	if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK) {
+		len = snprintf(msg, sizeof(msg), "can filter failed\r\n");
+		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+		return HAL_ERROR;
+	}
+	if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK) {
+		len = snprintf(msg, sizeof(msg), "can start failed\r\n");
+		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+		return HAL_ERROR;	
+	}
+	
+	len = snprintf(msg, sizeof(msg), "can started\r\n");
+	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+	
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef sendHeartBeat(uint8_t counter, float vbus, Encoder& enc, uint8_t lastCmd) {
+	if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) == 0) {
+		return HAL_BUSY;
+	}
+
+	//9 member struct type for FDCAN1. It is essentially a description of the frame
+	//alongside the data
+	/*
+	* there are two types of CAN, classic CAN and CAN-FD. CAN-FD is never but the ESP32's CAN
+	* controller only understands classic CAN. So we gotta configure FDCAN so that it isn't used
+	*/
+	FDCAN_TxHeaderTypeDef header;
+	header.Identifier = CAN_ID_HEARTBEAT; // the frame's ID (0x701)
+	header.IdType = FDCAN_STANDARD_ID; //11-bit ID
+	header.DataLength = FDCAN_DLC_BYTES_8; //the 8 data bytes
+	header.ErrorStateIndicator = FDCAN_ESI_ACTIVE; //CAN-FD only; this is the normal value
+	header.BitRateSwitch = FDCAN_BRS_OFF; //CAN-FD only; off
+	header.FDFormat = FDCAN_CLASSIC_CAN; //classic frame
+	header.TxEventFifoControl = FDCAN_NO_TX_EVENTS; //doesn't log sent frames
+	header.TxFrameType = FDCAN_DATA_FRAME;
+	header.MessageMarker = 0;
+
+	uint8_t data[8] = {0,0,0,0,0,0,0,0};
+
+	uint16_t vbusMv = static_cast<uint16_t>(vbus * 1000.0f);
+
+	//need to split uint16_t into two bytes since CAN transmits in bytes?
+	data[0] = counter; //blink counter
+	data[1] = ((vbusMv >> 0) & 0b11111111); //vbus low byte
+	data[2] = ((vbusMv >> 8) & 0b11111111); //vbus high byte
+	data[3] = ((enc.getRawCount() >> 0) & 0b11111111); //encoder count low byte
+	data[4] = ((enc.getRawCount() >> 8) & 0b11111111); //encoder count high byte
+	data[5] = enc.getMagStatus();
+	data[7] = lastCmd;
+	if (faultLatched) {
+		data[6] = 1;
+	}
+	else {
+		data[6] = 0;
+	}
+
+	//HAL_FDCAN_AddMessageToTxFifoQ returns a HAL_StatusTypeDef. The lien does two things at once,
+	return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &header, data);
+}
+
+/*
+*  Recieved frames wait in RX FIFO 0, a queue in FDCAN1 with 3 slots. Nothing leaves the
+* queue until the code takes it out. If you don't take them out, it fills up and new frames
+* are dropped.
+*/
+HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
+	/*
+	* repeat as long as at least one frame is waiting. Each pass takes out on frame, the oldest first
+	*/
+	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
+		//Empty variables the HAL fills in. Header (ID, length..) and the data bytes
+		FDCAN_RxHeaderTypeDef rxHeader;	
+		uint8_t rxData[8];
+
+		if (HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &rxHeader, rxData) != HAL_OK) {
+			return HAL_ERROR;
+		} 
+		
+		//only frames with the test ID count
+		if (rxHeader.Identifier == CAN_ID_TEST_CMD) {
+			lastCmd = rxData[0];
+		}
+	}
+
+	return HAL_OK;
+}
+
 void app_main() {
 
 	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // turn on the debug/trace block DWT lives in
 	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;              // start the cycle counter
 
-	static constexpr bool RUN_MOTOR = true;
+	static constexpr bool RUN_MOTOR = false;
 	static constexpr float VBUS_MIN = 8.0f;
 	static constexpr float VBUS_MAX = 20.0f;
 
@@ -474,8 +577,13 @@ void app_main() {
 	len = snprintf(msg, sizeof(msg), "offsets A=%d B=%d C=%d\r\n", static_cast<int>(currentOffsets[0]), static_cast<int>(currentOffsets[1]), static_cast<int>(currentOffsets[2]));
 	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
+	if (startCan() != HAL_OK) {
+		//startCan() already prints the failure and the blink loop carries on
+	}
+
 	if (RUN_MOTOR == false) {
 		int counter = 0;
+		uint8_t lastCmd = 0;
 		while (true) {
 			if (faultLatched == true) {
 				stopOnFault(myDrv8316, myMotorDriver);
@@ -490,12 +598,23 @@ void app_main() {
 			counter++;
 
 			HAL_StatusTypeDef encStatus = myEncoder.update();
+			dbgEncStatus = static_cast<int>(encStatus);
+			dbgEncRaw    = myEncoder.getRawCount();
+			dbgEncMag    = myEncoder.getMagStatus();
 			len = snprintf(msg, sizeof(msg), "enc status=%d count=%d mag=%d\r\n", static_cast<int>(encStatus), myEncoder.getRawCount(), myEncoder.getMagStatus());
 			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
 			float vbusNow = 0.0f;
 			HAL_StatusTypeDef vbusStatus = readVbus(vbusNow);
+			dbgVbus = vbusNow;
 			len = snprintf(msg, sizeof(msg), "vbus status=%d mV=%d\r\n", static_cast<int>(vbusStatus), static_cast<int>(vbusNow * 1000.0f));
+			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+
+			HAL_StatusTypeDef rxStatus = pollCanRx(lastCmd); //a failure will show up as the echo freezing in python
+			dbgCanRxStatus = static_cast<int>(rxStatus);
+
+			HAL_StatusTypeDef canStatus = sendHeartBeat((counter >> 0) & 0b11111111, vbusNow, myEncoder, lastCmd);
+			len = snprintf(msg, sizeof(msg), "can tx status=%d\r\n", static_cast<int>(canStatus));
 			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		}
 	}

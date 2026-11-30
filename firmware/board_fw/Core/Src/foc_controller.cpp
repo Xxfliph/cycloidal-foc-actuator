@@ -92,6 +92,17 @@ void FocController::computeDuties(float vd, float vq, float thetaE, float duty[3
 	}
 }
 
+void FocController::currentsToDq(const float currents[3], float thetaE, float& id, float& iq) const {
+	float I_alpha = currents[0];
+	float I_beta = (currents[1]-currents[2])*ONE_OVER_SQRT3;
+
+	float cosTheta = cosf(thetaE);
+	float sinTheta = sinf(thetaE);
+
+	id = I_alpha*cosTheta + I_beta*sinTheta;
+	iq = -1*I_alpha*sinTheta + I_beta*cosTheta;
+}
+
 void FocController::setCalibration(float offset, int8_t direction) {
 	offset_ = offset;
 	direction_ = direction;

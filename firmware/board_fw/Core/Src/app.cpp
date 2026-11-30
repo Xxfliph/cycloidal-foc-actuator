@@ -198,8 +198,11 @@ volatile float dbgIc = 0.0f;
 volatile float dbgIsum = 0.0f;
 volatile float dbgIcommon = 0.0f;
 
+volatile float dbgId = 0.0f;
+volatile float dbgIq = 0.0f;
+
 static constexpr int CAPTURE_LEN = 200;
-volatile float capture[CAPTURE_LEN][4]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle
+volatile float capture[CAPTURE_LEN][6]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle, column 5 = id, column 6 = iq
 volatile int captureIndex = 0;
 volatile bool captureDone = false;
 
@@ -584,7 +587,7 @@ void app_main() {
 	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // turn on the debug/trace block DWT lives in
 	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;              // start the cycle counter
 
-	static constexpr bool RUN_MOTOR = false;
+	static constexpr bool RUN_MOTOR = true;
 	static constexpr float VBUS_MIN = 8.0f;
 	static constexpr float VBUS_MAX = 20.0f;
 
@@ -745,6 +748,10 @@ void app_main() {
 	myPIController.reset();
 	float dutyArray[3];
 	float currents[3] = {0.0f, 0.0f, 0.0f};
+	float thetaE = 0.0f;
+	float id = 0.0f;
+	float iq = 0.0f;
+
 	float commonMode = 0.0f;
 	uint8_t failedReads = 0;
 	static constexpr uint8_t MAX_FAILED_READS = 20;
@@ -823,7 +830,9 @@ void app_main() {
 				capture[captureIndex][1] = currents[1];
 				capture[captureIndex][2] = currents[2];
 				capture[captureIndex][3] = myEncoder.getAngle();
-
+				capture[captureIndex][4] = id;
+				capture[captureIndex][5] = iq;
+				
 				captureIndex ++;
 
 				if (captureIndex >= CAPTURE_LEN) {
@@ -842,7 +851,7 @@ void app_main() {
 			dbgAngle = myEncoder.getAngle();
 			dbgVel = myEncoder.getVelocity();
 
-			float thetaE = myFocController.electricalAngle(myEncoder.getAngle());
+			thetaE = myFocController.electricalAngle(myEncoder.getAngle());
 			if (USE_VELOCITY_LOOP) {
 				myFocController.computeDuties(0.0f, vq, thetaE, dutyArray);
 			}
@@ -860,6 +869,9 @@ void app_main() {
 			dbgIc = currents[2];
 			dbgIcommon = commonMode;
 			dbgIsum = dbgIa + dbgIb + dbgIc;
+			myFocController.currentsToDq(currents, thetaE, id, iq);
+			dbgId = id;
+			dbgIq = iq;
 		}
 		if (failedReads > MAX_FAILED_READS) {
 			myMotorDriver.disable();

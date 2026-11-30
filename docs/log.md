@@ -1400,3 +1400,126 @@ One entry per work session. Write what you did, what broke, and what you decided
   three channels.
 - Never use `HAL_Delay` in the control loop; use a `HAL_GetTick()` timestamp check.
 
+## Nov 30: Id/Iq from the measured currents, stop codes on the LED, FOC update in the ADC interrupt
+
+### Firmware: Clarke/Park on the measured currents
+- `FocController::currentsToDq(currents[3], thetaE, id, iq) const`: pure math, next to `computeDuties()`.
+  - Clarke: Iα = Ia, Iβ = (Ib − Ic)/√3. Park: Id = Iα·cos θe + Iβ·sin θe, Iq = −Iα·sin θe + Iβ·cos θe.
+  - Same (amplitude-invariant) form as the inverse transforms in `computeDuties()`, so Iq comes out equal to
+    the peak phase current.
+  - Tested on the PC first with three made-up vectors (θe = 0, π/2, 1.0 rad, all a pure 40 mA q current):
+    all three gave Id = 0, Iq = 0.040.
+- Called right after `readPhaseCurrents()`, using this pass's θe. Id and Iq added to the capture buffer
+  (now 200 × 6: Ia, Ib, Ic, angle, Id, Iq = 4800 bytes).
+
+**Results (VQ 1 V, 15 V PD trigger, front housing off)**
+
+| Run | Speed | Iq mean (std) | Id mean (std) |
+|---|---|---|---|
+| Free | 15.44 rad/s | +34.4 mA (9.0) | +1.6 mA (11.5) |
+| Pinched | 9.74 rad/s | +116.6 mA (12.9) | +6.5 mA (16.6) |
+
+- Positive VQ gives positive Iq, so the current sign convention is settled: `readPhaseCurrents()` stays
+  as it is.
+- Iq is steady and Id stays near 0, which also rules out the sense channels being swapped (that would make
+  Id/Iq swing at twice the electrical frequency) or shifted by one phase (that would give a big steady Id).
+- Pinching tripled Iq while Id stayed small: the current that rises with load is all torque current.
+- In the pinched run Id has a ripple about 6 times per electrical turn, which fits the dead-time flattening
+  seen in the phase waves. Iq's occasional dips line up with the single-sample spikes in the phase currents.
+
+### Firmware: stop codes on the status LED
+- With no UART, all 8 "stop forever" places looked the same: D5 on, D4 frozen, motor off.
+- `stopForever(code)`: stores the code in `dbgStopCode` (for Live Expressions) and blinks D4 that many times
+  (200 ms on/off), pauses 1 s, repeats, feeding the watchdog. Every stop loop now calls it after turning the
+  driver off.
+
+  | Blinks | Stop |
+  |---|---|
+  | 1 | ADC calibration failed |
+  | 2 | vbus read failed |
+  | 3 | driver boot failed |
+  | 4 | current offsets failed |
+  | 5 | vbus out of range |
+  | 6 | calibration failed (`dbgStage` −1/−2 says which part) |
+  | 7 | encoder failed while running |
+  | 8 | nFAULT |
+
+- Tested by setting `VBUS_MAX = 10` → 5 blinks, `dbgStopCode = 5`. The heartbeat toggles evenly with no
+  pause, so the two can't be confused.
+
+### Firmware: FOC update moved into the ADC interrupt (20 kHz)
+- Why: a current loop needs a fixed rhythm (sample currents → compute → new duties once per PWM cycle).
+  Before, the loop ran as fast as `while (true)` went and used whichever current set happened to be ready.
+- The ADC already converts SOA/SOB/SOC every 50 µs (TIM1 CC4). Turned on its end-of-sequence interrupt and
+  wrote `HAL_ADCEx_InjectedConvCpltCallback()` (overrides ST's empty weak one, same idea as the nFAULT
+  callback).
+  - Read ST's `HAL_ADC_IRQHandler`: it calls the callback while JEOS is still set and clears JEOC/JEOS after
+    it returns, so `readPhaseCurrents()` works unchanged inside it. With an external trigger it doesn't
+    turn itself off after one sequence.
+  - The interrupt is only switched on (`__HAL_ADC_ENABLE_IT(&hadc1, ADC_IT_JEOS)`) right before the control
+    loop. Blink mode never turns it on.
+- Inside the callback, in order: encoder → θe → currents → Id/Iq → `computeDuties` → `setDuty`. The current
+  PI will slot in between Id/Iq and the duties.
+- The capture moved in too: every 20th call (1 ms), starting after 40 000 calls (2 s). All 6 columns of a
+  row now come from the same 50 µs sample.
+- Main loop now only does the slow jobs: fault check, encoder-failed check, watchdog, heartbeat, and every
+  1 ms the velocity PI, which writes `vqCommand` for the interrupt to use.
+- Things I had to learn for this:
+  - The objects are locals in `app_main` and ST's code calls the callback with no way to pass them in → global
+    pointers (`focPtr`, `driverPtr`, `encPtr`), set with `&myEncoder` etc. after calibration;
+    `encPtr->getAngle()` calls the same object as `myEncoder.getAngle()`.
+  - `focRunning` gates the callback: it does nothing until calibration is done (otherwise it would overwrite
+    calibration's hold duties).
+  - Encoder failures are counted in the interrupt (21 in a row → driver off + `encoderFailed` flag); main
+    sees the flag and stops with code 7. No delays, prints or stop loops inside an interrupt.
+  - **Only one place may touch the encoder.** If main still read it, the interrupt could cut in halfway
+    through main's SPI transfer and both reads would get garbage.
+  - Floats and bools shared between main and the interrupt are `volatile`, and a single one is read in one
+    step on this chip, so no extra locking is needed for these.
+- NVIC: USART1 and FDCAN1 lowered from 0 to 5 so they can never delay the FOC interrupt. ADC and nFAULT
+  stay at 0. The HAL tick (TIM6) is 15, the lowest, so `HAL_GetTick()` doesn't advance inside the callback.
+- Result: same as before the move. 15.56 rad/s, Iq +35.2 mA, Id −4.8 mA, `isrCount` climbing ~20 000/s.
+
+### How long the interrupt takes
+- Stopwatch with the DWT cycle counter (170 cycles = 1 µs, budget 50 µs = 8500 cycles), plus split timers
+  around each part.
+- I expected 3000–5000 cycles. At the default Debug setting (no optimization, `-O0`) the worst call took
+  8116 cycles = 95 % of the budget, with no room for a current loop. Measuring beat guessing.
+- Switched both compilers (G++ for my code, GCC for the C files including ST's HAL) to `-O2`.
+
+| Part | -O0 | -O2 | -O2 µs |
+|---|---|---|---|
+| Encoder read | 3917 | 2587 | 15.2 |
+| θe + currents + Clarke/Park | 2163 | 1511 | 8.9 |
+| `computeDuties` + `setDuty` | 1480 | 1028 | 6.0 |
+| Total (latest call) | 7664 | 5343 | 31.4 |
+| **Worst call** | 8116 | **5607** | **33.0 (66 %)** |
+
+- The FPU is on (FPv4-SP-D16, hard-float ABI), so the remaining time is mostly the library `cosf`/`sinf`
+  (called 4 times per interrupt for the same angle) and ST's general-purpose SPI code. The SPI clock itself
+  is only ~6 µs of the encoder's 15 µs.
+- ~17 µs of room left; a current loop's two PIs need only a few hundred cycles. Possible later speed-ups:
+  SPI2 prescaler 32 → 16, one `cosf`/`sinf` per interrupt, a register-level SPI read.
+
+**Bugs caught by reading the file before flashing**
+- `currentsToDq` written without `FocController::` in front: a separate plain function, not the class member.
+- Iβ divided by 1/√3 instead of multiplied: 3× too big.
+- Missing minus on the Iq line: would have looked exactly like an inverted current sign.
+- Pointers declared inside `app_main`, where the callback can't see them.
+- `encPtr = myEncoder` instead of `&myEncoder`.
+- Constants the callback needs left inside `app_main`.
+- A failed encoder read didn't `return`: it would have set duties from a stale angle, and kept doing it
+  after the shutdown.
+- `float duty[3] = computeDuties(...)`: the function fills the array, it doesn't return one.
+- Max timer written as `+=` instead of `=`, so the max would never have been right.
+
+### Lessons
+- An interrupt callback can't see `app_main`'s locals. Hand it the objects through global pointers, and
+  gate it with a flag until it's safe to run.
+- One owner per peripheral: if an interrupt uses the SPI bus, nothing else may.
+- Interrupt rules: no delays, no prints, no waiting on `HAL_GetTick()`, finish well inside the period.
+  Slow decisions (stop forever) go back to main through a flag.
+- Measure timing, don't estimate it. My guess was off by 2×.
+- CubeIDE's Debug build uses `-O0` by default; check the optimization level before judging speed.
+- 0 errors still doesn't mean correct. Read the saved file before flashing.
+

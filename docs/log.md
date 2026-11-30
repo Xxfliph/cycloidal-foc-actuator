@@ -1188,3 +1188,215 @@ One entry per work session. Write what you did, what broke, and what you decided
 - At home on the PD trigger: CAN bring-up on J2 with the CANable (check the GH cable's pin order, termination,
   then a heartbeat frame and a Python script that prints it).
 - Then the current loop: readings → amps → Clarke/Park → Id/Iq PI in the ADC interrupt.
+
+## Nov 26: first motor spin on the custom board
+
+**Setup (WARG bench)**
+- Board A on the GM3506 through housing_rear's 2 mm plate, motor wires on J5.
+- Keysight at 12 V with a 0.3 A current limit. Jumper-wire leads were fine at this current.
+- Powered up first with `RUN_MOTOR = false`: 31 mA, same as before, so the board
+  survived the trip. Then flashed the `RUN_MOTOR = true` build.
+- No UART this time (the pads are too fragile to keep re-soldering). Watched everything
+  in CubeIDE Live Expressions instead, using debug globals I added: `dbgStage`
+  (1 driver ready, 2 calibrated, 3 running, negative = which failure),
+  `dbgCalOffset`, `dbgAngle`, `dbgVel`.
+
+**Results**
+
+| Test | Result |
+|---|---|
+| Calibration repeatability | offset 3.5416 / 3.6068 / 3.5462 rad free, 3.5236 / 3.6620 with the gearbox (≈ 0.7° spread at the rotor) |
+| Fixed VQ = +1 V / −1 V | +16.8 / −16.8 rad/s, same speed both ways, so the calibration offset is right |
+| Current and heat | 0.039 A at 12 V free-running (~8 mA over idle); driver, inductor and motor cool |
+| Velocity loop (target 10 rad/s, dev-rig gains) | 9.9–10 rad/s free; 9.3–10.6 rad/s through the gearbox |
+| Gearbox current | 0.057–0.10 A, rising and falling over each turn |
+| Faults | none |
+
+- The dev-rig code and gains worked unchanged on the new hardware. Direction +1 was
+  right first time.
+- The speed and current swings through the gearbox come from the cycloid's tight spots
+  (the housing misalignment): the loop speeds up and slows down as it pushes through
+  them. These are my "before" numbers for the housing_front skirt reprint.
+- Cleaned the rosin residue off the board with IPA afterwards.
+
+**Lessons**
+- Live Expressions only shows globals. If the only code that writes a variable can never
+  run (e.g. `RUN_MOTOR = false`), the compiler removes the variable and it shows
+  "Failed to evaluate".
+- `dbgCalOffset` is an electrical angle. Divide by 11 pole pairs for the rotor angle,
+  so 0.14 rad of spread is only ~0.7° at the rotor.
+- Running ±VQ and comparing the two speeds is a quick check that the calibration
+  offset is right.
+
+**Next**
+- CAN at home on the PD trigger: check the GH cable, then a heartbeat frame and a Python
+  script to receive it.
+- Current sensing with the motor spinning, then the current loop (first closed-loop
+  test back on the bench supply).
+- Return the borrowed ST-Link or buy my own.
+- housing_front v2 with the skirt, then re-run the gearbox test.
+
+## Nov 28–29: CAN bring-up, no more UART, a USB-PD boot bug, and phase current sensing
+
+**Setup (at home, 15 V PD trigger)**
+- No CANable after all. What I actually had was a bare SN65HVD230 transceiver module, which only converts
+  3.3 V logic to CANH/CANL; it can't talk to a laptop on its own. Built a USB-CAN bridge instead: a spare
+  ESP32 running an slcan bridge sketch (not my code; test equipment, like a CANable) → SN65HVD230 module →
+  WARG's GH 4-pin cable, cut and tinned at the module end → J2.
+  - ESP32 GPIO 5 → module CTX, GPIO 4 ← CRX, 3V3 + GND. Cable: CANH, CANL, GND; pin 1 (VCC) left unconnected.
+  - Termination: the module's 120 Ω jumper on, JP1 on my board left open. 120 Ω measured across CANH/CANL.
+  - Laptop: python-can (slcan, 1 Mbit/s) and a small test script that prints what arrives.
+- Desoldered the UART wires. No UART at all now: status comes from the LEDs, Live Expressions over SWD,
+  and CAN.
+
+### Firmware: CAN on FDCAN1
+- CubeMX check: FDCAN clock mux = PCLK1 (170 MHz), prescaler 10, seg1 13, seg2 3 → 17 time quanta of
+  58.8 ns = 1000 ns per bit = 1 Mbit/s, sample point 82 %. (CubeMX shows 999999 bit/s; that's display rounding.)
+- Changed Auto Retransmission from Disable to Enable: a frame nobody acknowledges is re-sent instead of lost.
+- `startCan()`: global filter (standard-ID frames → RX FIFO 0, everything else rejected; 0 filters) →
+  `HAL_FDCAN_Start`. A failure doesn't stop the board, because CAN doesn't drive the motor yet.
+- `sendHeartBeat()`, once a second in the blink loop: queue-full check → `FDCAN_TxHeaderTypeDef` with all
+  9 fields set (a local struct starts with garbage, and a random `FDFormat` could make it a CAN-FD frame) →
+  8 data bytes → `HAL_FDCAN_AddMessageToTxFifoQ`.
+
+  | Byte | Holds |
+  |---|---|
+  | 0 | blink counter (low byte) |
+  | 1, 2 | vbus in mV, low byte first |
+  | 3, 4 | encoder raw count, low byte first |
+  | 5 | magnet status |
+  | 6 | fault latched (0/1) |
+  | 7 | echo of byte 0 of the last test frame from the laptop |
+
+  ID 0x701 = heartbeat. 16-bit numbers are split with shift-then-mask: 14870 mV → low byte 22, high byte 58,
+  and the laptop rebuilds 58 × 256 + 22 = 14870.
+- `pollCanRx(lastCmd)`: empties RX FIFO 0 every pass and keeps byte 0 of the last frame with ID 0x201
+  (laptop → board test frame). No UART to print it, so the board sends it back in heartbeat byte 7.
+- `dbgCanRxStatus` debug global so the receive status shows in Live Expressions.
+- Dropped the planned `printCanStatus()` (error counters): it only printed to the UART.
+- Committed: "CAN heartbeat and test-frame echo over FDCAN1".
+
+**Result (Stage 9 passed, both directions)**
+
+| Test | Result |
+|---|---|
+| Board → laptop | heartbeat every second, counter unbroken, vbus 14.65–14.93 V, mag 0, fault 0 |
+| Laptop → board | every test frame the laptop sent came back as the echo within 1–2 heartbeats |
+
+### Firmware: heartbeat LED in motor mode
+- D4 now toggles every 500 ms inside the control loop (`HAL_GetTick()` check, no `HAL_Delay`, so the loop
+  never stops). Blink mode stays at 1 s, so the blink rate shows which mode is running, and an LED stuck
+  on or off means a stop loop.
+- While adding it I accidentally deleted the control loop's `HAL_IWDG_Refresh()`. It still built with
+  0 errors, but the watchdog would have reset the chip every 2 s (recalibrating each time). Caught by
+  reading the file before flashing.
+
+### Bug: motor mode dead on the PD trigger, fine on the bench supply
+- Symptom: power LED on, no heartbeat, motor doesn't move. Blink mode worked fine on the same supply.
+- Cause: a USB-PD trigger outputs ~5 V first and only switches to 15 V after negotiating. The board boots at
+  ~5 V, and the firmware read vbus **once**, right at boot, so it read ~5 V. In motor mode that goes through
+  the 8–20 V safety check before calibration, which stopped the boot with "vbus out of range" — a message
+  that went to the UART I'd just removed. Blink mode has no range check, and the bench supply has no 5 V
+  step, which is why it never showed up before.
+- Proof: power up, wait for 15 V, then reset the chip by touching J4 pin 4 (NRST) to pin 5 (GND) → the motor
+  calibrated and spun.
+- Fix: `waitForVbus(minVolts, vbus)`: reads vbus every 10 ms (feeding the watchdog) until it has stayed above
+  8 V for 200 ms in a row, then takes that reading. One timestamp does the counting: every reading below 8 V
+  moves it to "now", so `now − aboveSinceMs` only reaches 200 ms once vbus stays up. Times out after 3 s and
+  lets the existing range check decide; an ADC failure still stops the boot.
+- Result: motor started on its own on 3 out of 3 power-ups.
+
+### Firmware: phase current sensing (Stage 8.6)
+- `readPhaseCurrents(offsets, currents[3], commonMode)`:
+  - The ADC has been converting SOA/SOB/SOC every 50 µs since `measureCurrentOffsets()` started it
+    (TIM1 CH4 trigger). The function only reads when the ADC's **JEOS** flag (end of injected sequence) is
+    set, so all three values are from the same trigger and never half-updated. No complete set yet →
+    returns `HAL_BUSY` straight away instead of waiting up to 50 µs like `InjectedPollForConversion`.
+  - Reads ranks 1–3, clears JEOC + JEOS, converts:
+    I = (counts − offset) / 4095 × 3.24 V / 0.6 V/A → 1.319 mA per count.
+  - Then subtracts the common-mode part (the average of the three), see below. Returns it as `commonMode`
+    so it can still be watched (`dbgIcommon`).
+  - Called every control-loop pass after the encoder block, and in the blink loop.
+  - Sign (whether + means current into or out of the motor) isn't fixed yet; Iq will settle it.
+- First test, motor off (blink loop): Ia +3.0, Ib −1.7, Ic −15.0 mA. Zero is still where the boot offsets
+  put it.
+- Motor at VQ 1 V: Live Expressions showed the sum swinging ±0.05–0.08 A. But adding up the three values
+  on screen didn't even give the `dbgIsum` shown next to them: **Live Expressions reads the globals one at a
+  time while the loop keeps overwriting them**, so one screenshot mixes different loop passes.
+- **RAM capture buffer** to get values from the same instant: `capture[200][4]` (Ia, Ib, Ic, mechanical
+  angle), one row per ms inside the control loop's 1 ms block, starting 2 s after the spin starts
+  (`CAPTURE_START_MS`), then `captureDone = true`. Read out by suspending the core and typing
+  `dump binary value C:/Users/jonny/Desktop/capture.bin capture` in CubeIDE's Debugger Console (GDB writes
+  the 3200 bytes straight to a file), then plotting with a throwaway Python script (not in the repo).
+  A reset loses it (startup code zeroes all globals).
+- **What the capture showed:** the rows did add up wrong, by up to −80…+130 mA, and all three phases jumped
+  up or down **together** from one row to the next, faster than a 36 ms sine can change (about 11 mA/ms
+  at most). That's common-mode noise (the same error on every channel), and it was bigger than the
+  free-running signal. Subtracting the three-phase average left three clean waves. Real currents in a
+  3-wire motor always add to 0, so anything all three share is error. Moved that subtraction into the
+  firmware.
+- Source of the common-mode noise not found yet (it appears with the bridge switching; candidates: the
+  amplifiers' shared reference, the ADC reference / 3V3 rail, ground bounce). Check with the scope at WARG.
+
+**Results (15 V PD trigger, front housing off)**
+
+| Test | Result |
+|---|---|
+| VQ 1 V, free | 15.8 rad/s, three waves 120° apart, period 36 ms (= 2π / (15.8 × 11)), ±40 mA, sum 0 |
+| VQ 0 (switching at 50 %, no current) | rotor still; phase averages within ±5 mA; noise ±10 mA on A and C, ±2 mA on B |
+| VQ 1 V, pinched by hand | 6.8 rad/s, period 84 ms, ±140–175 mA, order A → B → C, noise still ±10 mA |
+
+- The current follows the load: pinching slowed it and the current rose about 4×.
+- The waves are flat-topped and pause near 0 at each zero crossing. Likely the driver's dead time: during
+  the short gap where both FETs of a phase are off, the phase voltage depends on the current's direction,
+  not the PWM, and at only 1 V commanded out of 15 V that error is a big fraction. A closed current loop
+  should correct it.
+- A few single-sample spikes (~50 mA); recheck once the FOC update runs in the ADC interrupt.
+- Plots saved: raw vs common-mode removed, the VQ 0 noise floor, the pinched run.
+
+**Bugs caught by reading the file before flashing (all built with 0 errors)**
+- `counts[1]`, `[2]`, `[3]` on a 3-element array: writes past the end, and phase A never filled.
+- `for (j = 0; j < 2; ...)`: phase C never converted.
+- `captureIndex >+ CAPTURE_LEN` compiles as `> +200`, so one extra row is written past the end of the buffer.
+- `(a + b + c / 3)`: only `c` gets divided. Needs brackets.
+- The capture block pasted over `vq = PI.update(...)`, which would have silently broken the velocity loop.
+- A volatile global passed to a `float&` parameter: compile error. Pass a local and copy it after.
+- Test call placed before the loop instead of inside it: it would have run once, returned `HAL_BUSY`, and
+  the debug values would have stayed at a "perfect" 0.
+
+### Scares (none were the board)
+- **"No blink" after flashing:** the board still had the old motor-mode firmware, and the debug session that
+  flashed the new one was halted at `main()` waiting for Resume.
+- **J1 read 10.6 Ω instead of 85.3 kΩ:** measured with the PD trigger, ST-Link and CAN cable still attached.
+  With everything unplugged: 85.3 kΩ, same as the day it arrived. 3V3–GND and GND–PGND also matched
+  Nov 23.
+- **Power LED off after a power-cycle:** I'd re-plugged the charger after ~1 s. The charger/PD trigger
+  needs a few seconds to renegotiate 15 V; with a 10 s wait it came on every time.
+- **"Target is not responding" with the motor running:** first blamed on the long SWD traces. After the
+  PD-trigger fix, the debugger stayed connected on Auto speed for the whole current-sensing session with
+  the motor running, so it was most likely the power-up problem, not the traces.
+
+### Lessons
+- "Is it shorted?" only means something with the board on its own. Anything attached (a PD trigger, a
+  powered ST-Link) is part of what the meter measures.
+- After flashing, end the debug session or press Resume, then power-cycle. Otherwise the chip sits at
+  `main()` and looks dead.
+- Wait ~10 s before plugging a USB-PD supply back in.
+- A safety check that runs once at boot needs the supply to have settled first. And a check that stops the
+  board needs a way to say why, even without a UART.
+- A variable only exists inside the `{ }` it was declared in (the heartbeat call outside the blink loop
+  couldn't see `vbusNow`).
+- An output parameter (`float& vbus`) still needs the caller's variable to be declared.
+- `return someHalFunction(...);` returns that function's status directly.
+- Structs: `object.member` for an object, `pointer->member` for a pointer.
+- A float's bits aren't the number: cast to `uint16_t` before splitting it into bytes.
+- 0 errors doesn't mean correct: every step today built cleanly with a real bug in it. Read the saved file
+  before flashing.
+- An array of size 3 has indices 0, 1, 2. Writing `[3]` doesn't fail; it overwrites whatever is next.
+- Live Expressions is for slow status values. Anything that has to be from the same instant needs a
+  capture buffer.
+- A RAM buffer + GDB `dump` works like a free oscilloscope for values inside the loop.
+- Look at the data before trusting a sum: the problem wasn't the conversion, it was noise shared by all
+  three channels.
+- Never use `HAL_Delay` in the control loop; use a `HAL_GetTick()` timestamp check.
+

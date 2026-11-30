@@ -191,6 +191,18 @@ volatile int dbgEncStatus = -1;
 volatile int dbgCanRxStatus = -1;   // last pollCanRx() result: 0 = OK, 1 = ERROR
 volatile uint16_t dbgEncRaw = 0;
 volatile uint8_t  dbgEncMag = 0;
+//phase currents (A) and their sum
+volatile float dbgIa = 0.0f;
+volatile float dbgIb = 0.0f;
+volatile float dbgIc = 0.0f;
+volatile float dbgIsum = 0.0f;
+volatile float dbgIcommon = 0.0f;
+
+static constexpr int CAPTURE_LEN = 200;
+volatile float capture[CAPTURE_LEN][4]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle
+volatile int captureIndex = 0;
+volatile bool captureDone = false;
+
 
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
 	int len = 0;
@@ -434,6 +446,46 @@ HAL_StatusTypeDef measureCurrentOffsets(float offsets[3]) {
 	return HAL_OK;
 }
 
+/*
+ * The conversion: The DRV8316 outputs V_SOx = V_REF/2 + 0.6 V/A × I. Since we already measured
+ * the zero point (the offset), we only need the slope: amps per count = 3.24V/4095 / 0.6 V/A = 0.001319A
+ * I = (reading - offset) * 0.001319A. Example: reading 2130, offset 2075. 55 * 0.001319 A = 0.0725A
+ * 
+ * Wait for a complete set without blocking. The ADC converts rank 1, then 2 , then 3. If the code reads
+ * at random moments, it can catch the set updating halfway through (one value may be old) which would show errors
+ * that aren't real. To fix this, when all three are done the ADC sets a flag called JEOS (end of injected sequence)
+ * It returns HAL_BUSY if there isn't a new complete set yet (not an error)
+ */
+HAL_StatusTypeDef readPhaseCurrents(const float offsets[3], float currents[3], float& commonMode) {
+	static constexpr float ADC_MAX_COUNTS = 4095.0f;
+	static constexpr float VDDA_VOLTS = 3.24f;
+	static constexpr float CSA_GAIN = 0.6f;
+
+	if (__HAL_ADC_GET_FLAG(&hadc1, ADC_FLAG_JEOS) == 0) {
+		return HAL_BUSY;
+	}
+
+	uint32_t counts[3] = {0, 0, 0};
+	counts[0] = HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_1);
+	counts[1] = HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_2);
+	counts[2] = HAL_ADCEx_InjectedGetValue(&hadc1, ADC_INJECTED_RANK_3);
+
+	__HAL_ADC_CLEAR_FLAG(&hadc1, ADC_FLAG_JEOC | ADC_FLAG_JEOS);
+
+	for (int j = 0; j < 3; j++) {
+		currents[j] = (counts[j] - offsets[j]) /  ADC_MAX_COUNTS * VDDA_VOLTS / CSA_GAIN;
+	}
+
+	//removes the common-mode (the average of the three) from each current. This is because 
+	//real currents in a 3-wire motor always add to 0, so subtracting the average of the three
+	//only removes error
+	commonMode = (currents[0] + currents[1] + currents[2]) / 3.0f;
+	for (int j = 0; j < 3; j++) {
+		currents[j] -= commonMode;
+	}
+	return HAL_OK;
+}
+
 HAL_StatusTypeDef startCan() {
 	char msg[128];
 	int len = 0;
@@ -637,8 +689,19 @@ void app_main() {
 
 			HAL_StatusTypeDef encStatus = myEncoder.update();
 			dbgEncStatus = static_cast<int>(encStatus);
-			dbgEncRaw    = myEncoder.getRawCount();
-			dbgEncMag    = myEncoder.getMagStatus();
+			dbgEncRaw = myEncoder.getRawCount();
+			dbgEncMag = myEncoder.getMagStatus();
+
+			float currents[3] = {0.0f, 0.0f, 0.0f};
+			float commonMode = 0.0f;
+			if (readPhaseCurrents(currentOffsets, currents, commonMode) == HAL_OK) {
+				dbgIa = currents[0];
+				dbgIb = currents[1];
+				dbgIc = currents[2];
+				dbgIcommon = commonMode;
+				dbgIsum = dbgIa + dbgIb + dbgIc;
+			}
+
 			len = snprintf(msg, sizeof(msg), "enc status=%d count=%d mag=%d\r\n", static_cast<int>(encStatus), myEncoder.getRawCount(), myEncoder.getMagStatus());
 			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
@@ -681,12 +744,15 @@ void app_main() {
 	//variable declarations for FOC control
 	myPIController.reset();
 	float dutyArray[3];
+	float currents[3] = {0.0f, 0.0f, 0.0f};
+	float commonMode = 0.0f;
 	uint8_t failedReads = 0;
 	static constexpr uint8_t MAX_FAILED_READS = 20;
 	static constexpr float VQ = 1.0f;
 	static constexpr bool USE_VELOCITY_LOOP = false;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
+	static constexpr uint32_t CAPTURE_START_MS = 2000;
 	float vq = 0.0f;
 
 	//timer variable declaration
@@ -750,6 +816,20 @@ void app_main() {
 			float dt = elapsed/CYCLES_PER_SECOND;
 			float error = target - myEncoder.getVelocity();
 			vq = myPIController.update(error, dt);
+			// Capture: once the motor has run CAPTURE_START_MS (up to speed), store one complete
+			// row per ms: the latest currents[] and the angle, from the same pass. Stops when full.
+			if (!captureDone && (HAL_GetTick() - startMs >= CAPTURE_START_MS)) {
+				capture[captureIndex][0] = currents[0];
+				capture[captureIndex][1] = currents[1];
+				capture[captureIndex][2] = currents[2];
+				capture[captureIndex][3] = myEncoder.getAngle();
+
+				captureIndex ++;
+
+				if (captureIndex >= CAPTURE_LEN) {
+					captureDone = true;
+				}
+			}
 		}
 
 
@@ -773,6 +853,13 @@ void app_main() {
 		}
 		else {
             failedReads++;
+		}
+		if (readPhaseCurrents(currentOffsets, currents, commonMode) == HAL_OK) {
+			dbgIa = currents[0];
+			dbgIb = currents[1];
+			dbgIc = currents[2];
+			dbgIcommon = commonMode;
+			dbgIsum = dbgIa + dbgIb + dbgIc;
 		}
 		if (failedReads > MAX_FAILED_READS) {
 			myMotorDriver.disable();

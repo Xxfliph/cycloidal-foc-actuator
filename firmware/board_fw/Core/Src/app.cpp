@@ -200,12 +200,29 @@ volatile float dbgIcommon = 0.0f;
 
 volatile float dbgId = 0.0f;
 volatile float dbgIq = 0.0f;
+volatile int dbgStopCode = 0;      // which stop the board ended in (0 = still running), see stopForever()
 
 static constexpr int CAPTURE_LEN = 200;
 volatile float capture[CAPTURE_LEN][6]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle, column 5 = id, column 6 = iq
 volatile int captureIndex = 0;
 volatile bool captureDone = false;
 
+MotorDriver* driverPtr = nullptr;
+Encoder* encPtr = nullptr;
+FocController* focPtr = nullptr;
+float currentOffsets[3] = {0.0f, 0.0f, 0.0f};
+volatile bool focRunning = false;
+volatile float vqCommand = 0.0f;
+volatile bool encoderFailed = false;
+uint8_t failedReads = 0;
+static constexpr uint32_t CAPTURE_START_CALLS = 40000;
+static constexpr uint8_t MAX_FAILED_READS = 20;
+volatile uint32_t isrCount = 0; //counts interrupt calls, for the every-20th capture
+volatile uint32_t dbgIsrMaxCycles = 0;
+volatile uint32_t dbgIsrCycles = 0;
+volatile uint32_t dbgEncCycles = 0;   // encoder read
+volatile uint32_t dbgCurCycles = 0;   // thetaE + currents + Clarke/Park
+volatile uint32_t dbgDutyCycles = 0;  // computeDuties + setDuty
 
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
 	int len = 0;
@@ -310,6 +327,30 @@ void waitForUart() {
 }
 
 /*
+ * Every "stop forever" ends here. The caller already turned the driver off.
+ * No UART anymore, so D4 blinks the stop code: N short blinks, 1 s pause, repeat.
+ * 1 adc cal, 2 vbus read, 3 boot, 4 current offsets, 5 vbus out of range,
+ * 6 calibration, 7 encoder in the loop, 8 nFAULT
+ * HAL_Delay is fine here (no duties to freeze), longest gap between refreshes is 1 s.
+ */
+void stopForever(int code) {
+	dbgStopCode = code;
+	HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+	while (true) {
+		for (int i = 0; i < code; i++) {
+			HAL_IWDG_Refresh(&hiwdg);
+			HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_SET);
+			HAL_Delay(200);
+			HAL_IWDG_Refresh(&hiwdg);
+			HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);
+			HAL_Delay(200);
+		}
+		HAL_IWDG_Refresh(&hiwdg);
+		HAL_Delay(1000);
+	}
+}
+
+/*
 * Checked at the start of every pass. The callback already turned the driver off;
 * this part does the slow work the interrupt can't do:
 * 1. disable() -> sets the same pins through the class, so the object matches the hardware
@@ -332,10 +373,7 @@ void stopOnFault(Drv8316& drv, MotorDriver& motor) {
 		len = snprintf(msg, sizeof(msg), "read faults failed\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 	}
-	while(true) {
-		HAL_IWDG_Refresh(&hiwdg);
-	}
-		
+	stopForever(8);
 }
 
 /*
@@ -489,6 +527,87 @@ HAL_StatusTypeDef readPhaseCurrents(const float offsets[3], float currents[3], f
 	return HAL_OK;
 }
 
+/*
+ * Runs every 50 us when the ADC finishes SOA/SOB/SOC (TIM1 CC4 trigger).
+ * encoder -> thetaE -> currents -> Id/Iq -> duties. Capture every 20th call.
+ * No delays/prints here. Encoder failure: driver off + flag, main stops.
+ */
+extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
+	uint32_t startCycles = DWT -> CYCCNT; //start the stopwatch
+
+	if (hadc != &hadc1) {
+		return;
+	}
+
+	if (focRunning == false) {
+		return;
+	}
+
+	if(encPtr->update() == HAL_OK) {
+		failedReads = 0;
+		dbgAngle = encPtr->getAngle();
+		dbgVel = encPtr->getVelocity();
+	}
+	else {
+		failedReads ++;
+		if (failedReads > MAX_FAILED_READS) {
+			driverPtr->disable();
+			focRunning = false;
+			encoderFailed = true;
+		}
+		return;
+	}
+	uint32_t t1 = DWT->CYCCNT;
+	dbgEncCycles = t1 - startCycles;
+
+	float thetaE = focPtr->electricalAngle(encPtr->getAngle());
+
+	float currents[3] = {0.0f, 0.0f, 0.0f};
+	float commonMode = 0.0f;
+	float id = 0.0f;
+	float iq= 0.0f;
+
+	if (readPhaseCurrents(currentOffsets, currents, commonMode) == HAL_OK) {
+		focPtr->currentsToDq(currents, thetaE, id, iq);
+		dbgIa = currents[0];
+		dbgIb = currents[1];
+		dbgIc = currents[2];
+		dbgId = id;
+		dbgIq = iq;
+		dbgIcommon = commonMode;
+		dbgIsum = dbgIa + dbgIb + dbgIc;
+	}
+	uint32_t t2 = DWT->CYCCNT;
+	dbgCurCycles = t2 - t1;
+
+	float duty[3] = {0.0f, 0.0f, 0.0f};
+	focPtr->computeDuties(0.0f, vqCommand, thetaE, duty);
+	driverPtr->setDuty(duty);
+	uint32_t t3 = DWT->CYCCNT;
+	dbgDutyCycles = t3 - t2;
+
+	isrCount++;
+	if(isrCount >= CAPTURE_START_CALLS && isrCount % 20 == 0 && captureDone == false) {
+		capture[captureIndex][0] = currents[0];
+		capture[captureIndex][1] = currents[1];
+		capture[captureIndex][2] = currents[2];
+		capture[captureIndex][3] = encPtr->getAngle();
+		capture[captureIndex][4] = id;
+		capture[captureIndex][5] = iq;
+		
+		captureIndex ++;
+
+		if (captureIndex >= CAPTURE_LEN) {
+			captureDone = true;
+		}
+	}
+
+	dbgIsrCycles = DWT->CYCCNT - startCycles;
+	if(dbgIsrCycles > dbgIsrMaxCycles) {
+		dbgIsrMaxCycles = dbgIsrCycles;
+	}
+}
+
 HAL_StatusTypeDef startCan() {
 	char msg[128];
 	int len = 0;
@@ -599,9 +718,7 @@ void app_main() {
 	if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK) {
 		int len = snprintf(msg, sizeof(msg), "adc cal failed\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(1);
 	}
 
 	float vbus = 0.0f;
@@ -611,9 +728,7 @@ void app_main() {
 		//never got above 8V
 		int len = snprintf(msg, sizeof(msg), "vbus read failed\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(2);
 	}
 	int len = snprintf(msg, sizeof(msg), "vbus mV=%d\r\n", static_cast<int>(vbus * 1000.0f));
 	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
@@ -626,11 +741,14 @@ void app_main() {
 	*/
 	Drv8316 myDrv8316(&hspi3, DRV_CS_GPIO_Port, DRV_CS_Pin);
 	MotorDriver myMotorDriver(&htim1, DRV_OFF_GPIO_Port, DRV_OFF_Pin, PHASE_EN_GPIO_Port, PHASE_EN_Pin);
+	
 
 	Encoder myEncoder(&hspi2, ENC_CS_GPIO_Port, ENC_CS_Pin);
+	
 	__HAL_SPI_ENABLE(&hspi2);
 
 	FocController myFocController(vbus, 3.0f, 11);
+
 	PIController myPIController(0.3f, 3.0f, 2.0f);   // (kp, ki, outLimit) = your tuned dev-rig gains
 
 	
@@ -639,9 +757,7 @@ void app_main() {
 		myMotorDriver.disable();
 		int len =snprintf(msg, sizeof(msg), "boot failed, driver off\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(3);
 	}
 
 	dbgStage = 1;
@@ -658,14 +774,11 @@ void app_main() {
 		faultLatched = true;
 	}
 
-	float currentOffsets[3] = {0.0f, 0.0f, 0.0f};
 	if (measureCurrentOffsets(currentOffsets) != HAL_OK) {
 		myMotorDriver.disable();
 		int len = snprintf(msg, sizeof(msg), "current offsets failed, driver off\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(4);
 	}
 	len = snprintf(msg, sizeof(msg), "offsets A=%d B=%d C=%d\r\n", static_cast<int>(currentOffsets[0]), static_cast<int>(currentOffsets[1]), static_cast<int>(currentOffsets[2]));
 	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
@@ -673,6 +786,10 @@ void app_main() {
 	if (startCan() != HAL_OK) {
 		//startCan() already prints the failure and the blink loop carries on
 	}
+
+	focPtr = &myFocController;
+	driverPtr = &myMotorDriver;
+	encPtr = &myEncoder;
 
 	if (RUN_MOTOR == false) {
 		int counter = 0;
@@ -727,9 +844,7 @@ void app_main() {
 		myMotorDriver.disable();
 		int len = snprintf(msg, sizeof(msg), "vbus out of range, driver off\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(5);
 	}
 
 	// Calibrate after arming: if the DRV8316 faults during the 1 s hold, the nFAULT
@@ -739,27 +854,17 @@ void app_main() {
 		myMotorDriver.disable();
 		int len = snprintf(msg, sizeof(msg), "cal failed, driver off\r\n");
 		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-		while (true) {
-			HAL_IWDG_Refresh(&hiwdg);
-		}
+		stopForever(6);
 	}
 	dbgStage = 2;
 	//variable declarations for FOC control
 	myPIController.reset();
-	float dutyArray[3];
-	float currents[3] = {0.0f, 0.0f, 0.0f};
-	float thetaE = 0.0f;
-	float id = 0.0f;
-	float iq = 0.0f;
 
-	float commonMode = 0.0f;
-	uint8_t failedReads = 0;
-	static constexpr uint8_t MAX_FAILED_READS = 20;
 	static constexpr float VQ = 1.0f;
 	static constexpr bool USE_VELOCITY_LOOP = false;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
-	static constexpr uint32_t CAPTURE_START_MS = 2000;
+	
 	float vq = 0.0f;
 
 	//timer variable declaration
@@ -792,11 +897,21 @@ void app_main() {
 	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 	uint32_t lastBlinkMs = HAL_GetTick();
 
+	dbgStage = 3;
+	focRunning = true;
+	__HAL_ADC_ENABLE_IT(&hadc1, ADC_IT_JEOS);
 
 	while (true)
 	{
 		if (faultLatched == true) {
 			stopOnFault(myDrv8316, myMotorDriver);
+		}
+
+		if (encoderFailed == true) {
+			myMotorDriver.disable();
+			dbgStage = -3;
+			myPIController.reset();
+			stopForever(7);
 		}
 
 		HAL_IWDG_Refresh(&hiwdg);
@@ -823,67 +938,11 @@ void app_main() {
 			float dt = elapsed/CYCLES_PER_SECOND;
 			float error = target - myEncoder.getVelocity();
 			vq = myPIController.update(error, dt);
-			// Capture: once the motor has run CAPTURE_START_MS (up to speed), store one complete
-			// row per ms: the latest currents[] and the angle, from the same pass. Stops when full.
-			if (!captureDone && (HAL_GetTick() - startMs >= CAPTURE_START_MS)) {
-				capture[captureIndex][0] = currents[0];
-				capture[captureIndex][1] = currents[1];
-				capture[captureIndex][2] = currents[2];
-				capture[captureIndex][3] = myEncoder.getAngle();
-				capture[captureIndex][4] = id;
-				capture[captureIndex][5] = iq;
-				
-				captureIndex ++;
-
-				if (captureIndex >= CAPTURE_LEN) {
-					captureDone = true;
-				}
-			}
-		}
-
-
-
-
-		if (myEncoder.update() == HAL_OK) {
-			failedReads = 0;
-
-			dbgStage = 3;
-			dbgAngle = myEncoder.getAngle();
-			dbgVel = myEncoder.getVelocity();
-
-			thetaE = myFocController.electricalAngle(myEncoder.getAngle());
-			if (USE_VELOCITY_LOOP) {
-				myFocController.computeDuties(0.0f, vq, thetaE, dutyArray);
+			if (USE_VELOCITY_LOOP == true) {
+				vqCommand = vq;
 			}
 			else {
-				myFocController.computeDuties(0.0f, VQ, thetaE, dutyArray);
-			}
-			myMotorDriver.setDuty(dutyArray);
-		}
-		else {
-            failedReads++;
-		}
-		if (readPhaseCurrents(currentOffsets, currents, commonMode) == HAL_OK) {
-			dbgIa = currents[0];
-			dbgIb = currents[1];
-			dbgIc = currents[2];
-			dbgIcommon = commonMode;
-			dbgIsum = dbgIa + dbgIb + dbgIc;
-			myFocController.currentsToDq(currents, thetaE, id, iq);
-			dbgId = id;
-			dbgIq = iq;
-		}
-		if (failedReads > MAX_FAILED_READS) {
-			myMotorDriver.disable();
-			dbgStage = -3;
-			myPIController.reset();
-
-				waitForUart();   // same reason: make sure "encoder failed" actually gets sent
-			
-			int len = snprintf(msg, sizeof(msg), "encoder failed, driver off\r\n");
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-			while (true) {
-				HAL_IWDG_Refresh(&hiwdg);
+				vqCommand = VQ;
 			}
 		}
 

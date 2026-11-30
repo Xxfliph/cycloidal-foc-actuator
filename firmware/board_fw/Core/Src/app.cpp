@@ -223,6 +223,9 @@ volatile uint32_t dbgIsrCycles = 0;
 volatile uint32_t dbgEncCycles = 0;   // encoder read
 volatile uint32_t dbgCurCycles = 0;   // thetaE + currents + Clarke/Park
 volatile uint32_t dbgDutyCycles = 0;  // computeDuties + setDuty
+static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.17 A)
+volatile bool overCurrent = false;
+volatile float dbgTripCurrent = 0.0f;  // the phase current that tripped it
 
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
 	int len = 0;
@@ -330,7 +333,7 @@ void waitForUart() {
  * Every "stop forever" ends here. The caller already turned the driver off.
  * No UART anymore, so D4 blinks the stop code: N short blinks, 1 s pause, repeat.
  * 1 adc cal, 2 vbus read, 3 boot, 4 current offsets, 5 vbus out of range,
- * 6 calibration, 7 encoder in the loop, 8 nFAULT
+ * 6 calibration, 7 encoder in the loop, 8 nFAULT, 9 over-current
  * HAL_Delay is fine here (no duties to freeze), longest gap between refreshes is 1 s.
  */
 void stopForever(int code) {
@@ -576,6 +579,17 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 		dbgIq = iq;
 		dbgIcommon = commonMode;
 		dbgIsum = dbgIa + dbgIb + dbgIc;
+
+		// any phase over the limit -> driver off now, main stops with code 9
+		for (int j = 0; j < 3; j++) {
+			if (currents[j] > MAX_PHASE_CURRENT || currents[j] < -MAX_PHASE_CURRENT) {
+				driverPtr->disable();
+				focRunning = false;
+				dbgTripCurrent = currents[j];
+				overCurrent = true;
+				return;
+			}
+		}
 	}
 	uint32_t t2 = DWT->CYCCNT;
 	dbgCurCycles = t2 - t1;
@@ -912,6 +926,12 @@ void app_main() {
 			dbgStage = -3;
 			myPIController.reset();
 			stopForever(7);
+		}
+
+		if (overCurrent == true) {
+			myMotorDriver.disable();
+			myPIController.reset();
+			stopForever(9);
 		}
 
 		HAL_IWDG_Refresh(&hiwdg);

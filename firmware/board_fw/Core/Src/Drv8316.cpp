@@ -200,6 +200,11 @@ HAL_StatusTypeDef Drv8316::init() {
 		return HAL_ERROR;
 	}
 
+	//CR3: OVP at 22 V instead of 34 V
+	if (modifyRegister(5, 0b1 << 3, 0b1 << 3) != HAL_OK) {
+		return HAL_ERROR;
+	}
+
 	//only return ok if everything was written without error
 	return HAL_OK;
 }

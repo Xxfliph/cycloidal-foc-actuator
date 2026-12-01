@@ -37,7 +37,14 @@ volatile float dbgAngle = 0.0f;       // mechanical angle (rad)
 volatile float dbgVel = 0.0f;         // velocity (rad/s)
 
 static constexpr uint32_t CAN_ID_HEARTBEAT = 0x701;
-static constexpr uint32_t CAN_ID_TEST_CMD = 0x201;   // NEW: laptop -> board test frame
+static constexpr uint32_t CAN_ID_CMD = 0x201;   // NEW: laptop -> board test frame
+static constexpr uint8_t MODE_STOP = 0;
+static constexpr uint8_t MODE_RUN = 1;
+static constexpr float CMD_VEL_SCALE = 0.01f;   // rad/s per count in the 0x201 frame
+static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command
+static constexpr uint8_t STATE_STOPPED = 0;   // stop command received
+static constexpr uint8_t STATE_RUNNING = 1;
+static constexpr uint8_t STATE_TIMEOUT = 2;   // no valid command for 250 ms
 
 /*
  * Runs automatically when PB11 (DRV_FAULT = DRV8316 nFAULT) goes from high to low.
@@ -228,6 +235,7 @@ volatile bool overCurrent = false;
 volatile float dbgTripCurrent = 0.0f;  // the phase current that tripped it
 
 static constexpr bool L_TEST = false;
+static constexpr bool SCOPE_TEST = false;
 static constexpr float L_TEST_VD = 1.0f;
 static constexpr uint32_t L_TEST_START_CALLS = 40000;
 static constexpr uint32_t L_TEST_STEP_CALLS = 20;
@@ -563,6 +571,9 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 		return;
 	}
 
+	if(SCOPE_TEST) {
+		LED_GPIO_Port->BSRR = LED_Pin;
+	}
 	if(encPtr->update() == HAL_OK) {
 		failedReads = 0;
 		dbgAngle = encPtr->getAngle();
@@ -674,6 +685,10 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 	if(dbgIsrCycles > dbgIsrMaxCycles) {
 		dbgIsrMaxCycles = dbgIsrCycles;
 	}
+
+	if (SCOPE_TEST) {
+		LED_GPIO_Port->BSRR = LED_Pin << 16; //the << 16 means set the pin to low
+	}
 }
 
 HAL_StatusTypeDef startCan() {
@@ -761,12 +776,99 @@ HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
 		} 
 		
 		//only frames with the test ID count
-		if (rxHeader.Identifier == CAN_ID_TEST_CMD) {
+		if (rxHeader.Identifier == CAN_ID_CMD) {
 			lastCmd = rxData[0];
 		}
 	}
 
 	return HAL_OK;
+}
+
+// comment: what it does, 0x201 layout, why invalid frames are skipped
+HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, uint32_t& lastCmdMs) {
+	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
+		FDCAN_RxHeaderTypeDef rxHeader;	
+		uint8_t rxData[8];
+
+		if (HAL_FDCAN_GetRxMessage(&hfdcan1, FDCAN_RX_FIFO0, &rxHeader, rxData) != HAL_OK) {
+			return HAL_ERROR;
+		} 
+		
+		//only frames with the command ID count
+		if (rxHeader.Identifier != CAN_ID_CMD) {
+			continue;
+		}
+
+		if(rxHeader.DataLength != FDCAN_DLC_BYTES_8) {
+			continue;
+		}
+
+		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN) {
+			continue;
+		}
+
+		uint16_t joined = static_cast<uint16_t>(rxData[2] << 8) | static_cast<uint16_t>(rxData[1] << 0);
+
+		int16_t raw = static_cast<int16_t>(joined);
+		float vel = raw * CMD_VEL_SCALE;
+
+		//clamp the velocity
+		if (vel > MAX_TARGET_VEL) {
+			vel = MAX_TARGET_VEL;
+		}
+		else if (vel < -MAX_TARGET_VEL) {
+			vel = -MAX_TARGET_VEL;
+		}
+
+		mode = rxData[0];
+		targetVel = vel;
+		lastCmdMs = HAL_GetTick();
+	}
+
+	return HAL_OK;
+
+}
+
+/*
+* In motor mode the board secnds 0x701 every 100ms so the laptopt can see its state
+* (speed, speed it's aiming for, and the current)
+*/
+HAL_StatusTypeDef sendMotorHeartBeat(uint8_t counter, uint8_t state, float velocity, float targetVel, float iq) {
+	if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) == 0) {
+		return HAL_BUSY;
+	}
+
+	FDCAN_TxHeaderTypeDef header;
+	header.Identifier = CAN_ID_HEARTBEAT; // the frame's ID (0x701)
+	header.IdType = FDCAN_STANDARD_ID; //11-bit ID
+	header.DataLength = FDCAN_DLC_BYTES_8; //the 8 data bytes
+	header.ErrorStateIndicator = FDCAN_ESI_ACTIVE; //CAN-FD only; this is the normal value
+	header.BitRateSwitch = FDCAN_BRS_OFF; //CAN-FD only; off
+	header.FDFormat = FDCAN_CLASSIC_CAN; //classic frame
+	header.TxEventFifoControl = FDCAN_NO_TX_EVENTS; //doesn't log sent frames
+	header.TxFrameType = FDCAN_DATA_FRAME;
+	header.MessageMarker = 0;
+
+	uint8_t data[8] = {0,0,0,0,0,0,0,0};
+
+	int16_t velCounts = static_cast<int16_t>(velocity / CMD_VEL_SCALE);
+	int16_t targetCounts = static_cast<int16_t>(targetVel / CMD_VEL_SCALE);
+	int16_t iqMa = static_cast<int16_t>(iq * 1000.0f);
+
+	uint16_t velBits = static_cast<uint16_t>(velCounts);
+	uint16_t targetBits = static_cast<uint16_t>(targetCounts);
+	uint16_t iqBits = static_cast<uint16_t>(iqMa);
+
+	data[0] = counter; //blink counter
+	data[1] = state; //vbus low byte
+	data[2] = ((velBits >> 0) & 0b11111111); //velocity low byte
+	data[3] = ((velBits >> 8) & 0b11111111); //velocity high byte
+	data[4] = ((targetBits >> 0) & 0b11111111); //target low byte
+	data[5] = ((targetBits >> 8) & 0b11111111); //target high byte
+	data[6] = ((iqBits >> 0) & 0b11111111); //current low byte
+	data[7] = ((iqBits >> 8) & 0b11111111); //current high byte
+
+	return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &header, data);
 }
 
 void app_main() {
@@ -940,6 +1042,9 @@ void app_main() {
 	static constexpr float IQ_TEST = 0.05f;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
+	static constexpr bool USE_CAN_TARGET = true;     // false = old hard-coded step (for captures)
+	static constexpr uint32_t CMD_TIMEOUT_MS = 250;
+	static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
 	
 	float vq = 0.0f;
 
@@ -973,6 +1078,14 @@ void app_main() {
 	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 	uint32_t lastBlinkMs = HAL_GetTick();
 
+	uint8_t cmdMode = MODE_STOP;
+	float cmdVel = 0.0f;
+	uint32_t lastCmdMs = HAL_GetTick();
+	uint8_t state = STATE_STOPPED;
+	uint8_t prevState = STATE_STOPPED;
+	uint8_t heartbeatCounter = 0;
+	uint32_t lastHeartbeatMs = HAL_GetTick();
+
 	idController.reset();
 	iqController.reset();
 
@@ -1003,45 +1116,90 @@ void app_main() {
 
 		HAL_IWDG_Refresh(&hiwdg);
 
+		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, lastCmdMs);
+
+		if (HAL_GetTick() - lastCmdMs > CMD_TIMEOUT_MS) {
+			state = STATE_TIMEOUT;
+		}
+		else if (cmdMode == MODE_RUN) {
+			state = STATE_RUNNING;
+		}
+		else {
+			state = STATE_STOPPED;
+		}
+
+		if(state == STATE_RUNNING && prevState != STATE_RUNNING) {
+			myPIController.reset();
+			myVelocityIqPI.reset();
+		}
+
+		prevState = state;
+
 		// Heartbeat: toggle D4 every BLINK_INTERVAL_MS without stopping the loop.
 		// (500 ms here vs 1000 ms in the blink loop. Fast blink = motor mode.)
 		uint32_t currentTime = HAL_GetTick();
-		if ((currentTime - lastBlinkMs) >= BLINK_INTERVAL_MS) {
-			lastBlinkMs = currentTime;
-			HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+		if (!SCOPE_TEST) {
+			if ((currentTime - lastBlinkMs) >= BLINK_INTERVAL_MS) {
+				lastBlinkMs = currentTime;
+				HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
+			}
 		}
+
 
 		newTime = DWT->CYCCNT;
 		uint32_t elapsed = newTime-oldTime;
 		if (elapsed > CYCLES_PER_MS) {
 			oldTime = newTime;
 
-			if (HAL_GetTick()-startMs <	STEP_DELAY_MS) {
-				target = 0.0f;
-			}
-			else {
-				target = STEP_VEL;
-			}
-			float dt = elapsed/CYCLES_PER_SECOND;
-			float error = target - myEncoder.getVelocity();
-			vq = myPIController.update(error, dt);
-			if (USE_CURRENT_LOOP) {
-				if(USE_VELOCITY_LOOP) {
-					iqTarget = myVelocityIqPI.update(error, dt);
+			if (USE_CAN_TARGET) {
+				if (state == STATE_RUNNING) {
+					target = cmdVel;
 				}
 				else {
-					iqTarget = IQ_TEST;
+					target = 0.0f;
 				}
 			}
 			else {
-				if (USE_VELOCITY_LOOP == true) {
-					vqCommand = vq;
+				if (HAL_GetTick()-startMs <	STEP_DELAY_MS) {
+					target = 0.0f;
 				}
 				else {
-					vqCommand = VQ;
+					target = STEP_VEL;
 				}
 			}
 
+			if (USE_CAN_TARGET && state != STATE_RUNNING) {
+				iqTarget = 0.0f;
+				vqCommand = 0.0f;
+			}
+			else {
+				float dt = elapsed/CYCLES_PER_SECOND;
+				float error = target - myEncoder.getVelocity();
+				vq = myPIController.update(error, dt);
+				if (USE_CURRENT_LOOP) {
+					if(USE_VELOCITY_LOOP) {
+						iqTarget = myVelocityIqPI.update(error, dt);
+					}
+					else {
+						iqTarget = IQ_TEST;
+					}
+				}
+				else {
+					if (USE_VELOCITY_LOOP == true) {
+						vqCommand = vq;
+					}
+					else {
+						vqCommand = VQ;
+					}
+				}
+
+			}
+		}
+
+		if (HAL_GetTick() - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS) {
+			lastHeartbeatMs = HAL_GetTick();
+			sendMotorHeartBeat(heartbeatCounter, state, myEncoder.getVelocity(), target, dbgIq);
+			heartbeatCounter++;
 		}
 
 		// Every 20 ms, if the previous line has finished: write a new line into plotMsg,

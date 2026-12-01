@@ -227,6 +227,23 @@ static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current tr
 volatile bool overCurrent = false;
 volatile float dbgTripCurrent = 0.0f;  // the phase current that tripped it
 
+static constexpr bool L_TEST = false;
+static constexpr float L_TEST_VD = 1.0f;
+static constexpr uint32_t L_TEST_START_CALLS = 40000;
+static constexpr uint32_t L_TEST_STEP_CALLS = 20;
+volatile float lockedThetaE = 0.0f;
+
+static constexpr bool USE_CURRENT_LOOP = true;
+static constexpr float CURRENT_KP = 0.45f;
+static constexpr float CURRENT_KI = 5300.0f;
+static constexpr float CURRENT_DT = 0.00005f;
+static constexpr float CURRENT_LIMIT_V = 3.0f;
+volatile float iqTarget = 0.0f;
+volatile float dbgVd = 0.0f;
+volatile float dbgVq = 0.0f;
+PIController idController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
+PIController iqController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
+
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
 	int len = 0;
 	char msg[128];
@@ -564,6 +581,23 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 	dbgEncCycles = t1 - startCycles;
 
 	float thetaE = focPtr->electricalAngle(encPtr->getAngle());
+	float vd = 0.0f;
+	float vq = vqCommand;
+
+	if(L_TEST) {
+		vq = 0.0f;
+		if(isrCount < L_TEST_START_CALLS) {
+			lockedThetaE = thetaE;
+		}
+		else {
+			thetaE = lockedThetaE;
+		}
+		if(isrCount >= L_TEST_START_CALLS + L_TEST_STEP_CALLS && !captureDone) {
+			vd = L_TEST_VD;
+		}
+	}
+
+
 
 	float currents[3] = {0.0f, 0.0f, 0.0f};
 	float commonMode = 0.0f;
@@ -579,7 +613,6 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 		dbgIq = iq;
 		dbgIcommon = commonMode;
 		dbgIsum = dbgIa + dbgIb + dbgIc;
-
 		// any phase over the limit -> driver off now, main stops with code 9
 		for (int j = 0; j < 3; j++) {
 			if (currents[j] > MAX_PHASE_CURRENT || currents[j] < -MAX_PHASE_CURRENT) {
@@ -590,25 +623,46 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 				return;
 			}
 		}
+
+		if (USE_CURRENT_LOOP && !L_TEST) {
+			vd = idController.update(0.0f - id, CURRENT_DT);
+			vq = iqController.update(iqTarget - iq, CURRENT_DT);
+			dbgVd = vd;
+			dbgVq = vq;
+		} 
 	}
 	uint32_t t2 = DWT->CYCCNT;
 	dbgCurCycles = t2 - t1;
 
 	float duty[3] = {0.0f, 0.0f, 0.0f};
-	focPtr->computeDuties(0.0f, vqCommand, thetaE, duty);
+	focPtr->computeDuties(vd, vq, thetaE, duty);
 	driverPtr->setDuty(duty);
 	uint32_t t3 = DWT->CYCCNT;
 	dbgDutyCycles = t3 - t2;
 
 	isrCount++;
-	if(isrCount >= CAPTURE_START_CALLS && isrCount % 20 == 0 && captureDone == false) {
+
+	// L test: every call (50 us rows). Normal runs: every 20th call (1 ms rows).
+	bool takeSample = false;
+	if (L_TEST == true) {
+		if (isrCount >= L_TEST_START_CALLS && captureDone == false) {
+			takeSample = true;
+		}
+	}
+	else {
+		if (isrCount >= CAPTURE_START_CALLS && isrCount % 20 == 0 && captureDone == false) {
+			takeSample = true;
+		}
+	}
+
+	if (takeSample == true) {
 		capture[captureIndex][0] = currents[0];
 		capture[captureIndex][1] = currents[1];
 		capture[captureIndex][2] = currents[2];
 		capture[captureIndex][3] = encPtr->getAngle();
 		capture[captureIndex][4] = id;
 		capture[captureIndex][5] = iq;
-		
+
 		captureIndex ++;
 
 		if (captureIndex >= CAPTURE_LEN) {
@@ -875,6 +929,7 @@ void app_main() {
 	myPIController.reset();
 
 	static constexpr float VQ = 1.0f;
+	static constexpr float IQ_TEST = 0.05f;
 	static constexpr bool USE_VELOCITY_LOOP = false;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
@@ -910,6 +965,9 @@ void app_main() {
 
 	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 	uint32_t lastBlinkMs = HAL_GetTick();
+
+	idController.reset();
+	iqController.reset();
 
 	dbgStage = 3;
 	focRunning = true;
@@ -958,12 +1016,18 @@ void app_main() {
 			float dt = elapsed/CYCLES_PER_SECOND;
 			float error = target - myEncoder.getVelocity();
 			vq = myPIController.update(error, dt);
-			if (USE_VELOCITY_LOOP == true) {
-				vqCommand = vq;
+			if (USE_CURRENT_LOOP) {
+				iqTarget = IQ_TEST;
 			}
 			else {
-				vqCommand = VQ;
+				if (USE_VELOCITY_LOOP == true) {
+					vqCommand = vq;
+				}
+				else {
+					vqCommand = VQ;
+				}
 			}
+
 		}
 
 		// Every 20 ms, if the previous line has finished: write a new line into plotMsg,

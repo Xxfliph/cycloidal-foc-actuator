@@ -1443,6 +1443,7 @@ One entry per work session. Write what you did, what broke, and what you decided
   | 6 | calibration failed (`dbgStage` −1/−2 says which part) |
   | 7 | encoder failed while running |
   | 8 | nFAULT |
+  | 9 | over-current (any phase above 1.5 A) |
 
 - Tested by setting `VBUS_MAX = 10` → 5 blinks, `dbgStopCode = 5`. The heartbeat toggles evenly with no
   pause, so the two can't be confused.
@@ -1522,4 +1523,101 @@ One entry per work session. Write what you did, what broke, and what you decided
 - Measure timing, don't estimate it. My guess was off by 2×.
 - CubeIDE's Debug build uses `-O0` by default; check the optimization level before judging speed.
 - 0 errors still doesn't mean correct. Read the saved file before flashing.
+- A driver chip's built-in over-current limit may be far too high for a small motor; the real limit has to
+  be in firmware, on the measured current.
+- A safety setting written over SPI should be read back, so a failed write stops the boot instead of
+  passing silently.
 
+## Nov 30 (evening): over-voltage/over-current protection, measuring the winding, closed current loop
+
+### Firmware: protection before the current loop
+- **OVP lowered to 22 V.** `Drv8316::init()` now sets OVP_SEL (CR3 bit 3) after the CSA gain:
+  `modifyRegister(5, 0b1 << 3, 0b1 << 3)`. The trip is 20–22–23 V rising (SLVSH07 p13, p64).
+  - Why: a USB-C charger can't absorb regen current, so hard braking pumps VM up. The default 34 V is far
+    above what this board's TVS (~20 V) and PTC (24 V) are happy with.
+  - On OVP the DRV8316 turns all FETs off and pulls nFAULT low, so my nFAULT latch stops with code 8.
+- **Software over-current trip at 1.5 A.** The DRV8316's own OCP only offers 16 A or 24 A, so it's just a
+  dead-short backstop (left at 16 A, latched). In the ADC callback, any phase outside ±1.5 A → driver off,
+  `focRunning = false`, `overCurrent` flag → main stops with **9 blinks**. That's within one 50 µs cycle.
+  - 1.5 A = F1's hold current, inside the ±2.17 A sense range.
+  - Tested with the limit set to 0.08 A and a pinch → 9 blinks. Set back to 1.5 A.
+
+### Measuring the winding inductance
+- The current loop gains need the winding's L, and the GM3506 has none published (checked iFlight and
+  reseller pages).
+- Test mode `L_TEST`: θe frozen at the rotor's angle, vq = 0, vd stepped 0 → 1 V, capture every call
+  (50 µs rows). All current goes on the d-axis, which makes no torque, so the rotor stays still and the
+  winding acts like a plain R–L circuit: Id rises as I_final·(1 − e^(−t/τ)), τ = L/R.
+- Result: angle constant in all 200 rows, Id 3 → 256 mA, exponential fit **τ = 85 µs ± 7 µs**
+  → **L = τ·R = 85 µs × 2.8 Ω ≈ 0.24 mH per phase.**
+- Final current 256 mA, not 1 V / 2.8 Ω = 357 mA: about 0.28 V of the 1 V never reaches the winding
+  (dead time mostly, I think). That's a fixed voltage loss, so it doesn't change τ.
+
+![Inductance step](img/inductance_step_fit.png)
+
+### Firmware: the current loop
+- Two `PIController`s (my existing class) inside the ADC callback, right after `currentsToDq`:
+  vd = PI_d(0 − Id), vq = PI_q(iqTarget − Iq), dt = 50 µs, limit 3 V. Main only sets `iqTarget`.
+  - Global objects, because the callback can't see `app_main`'s locals.
+  - Inside the "currents read OK" branch, so the PIs never act on unread currents.
+  - Both reset right before `focRunning = true`.
+- Gains from the measured L: Kp = L·ωc, Ki = R·ωc. Ki/Kp = R/L, so the PI cancels the winding's own lag
+  and the closed loop is a simple first-order lag. First choice ωc = 2π × 300 Hz → **Kp 0.45 V/A,
+  Ki 5300 V/(A·s)**. Room to go to ~1 kHz later (the 20 kHz update + one-call delay set the ceiling).
+
+**Results (Iq target 50 mA, 15 V PD trigger, front housing off)**
+
+| | VQ 1 V, no current loop | Current loop, target 50 mA |
+|---|---|---|
+| Free | Iq 34.4 mA | **Iq 50.5 mA** (std 7.4), Id −0.2, 31 rad/s |
+| Pinched | Iq 116.6 mA | **Iq 50.5 mA** (std 5.6), Id −0.6, rotor stopped |
+
+- Before, the current was whatever the load made it. Now it's what I ask for, free or held.
+- Free, the speed isn't controlled (torque mode): 50 mA is more than friction needs, so it sped up until
+  friction took all of it.
+- Pinched, the phase currents are flat DC: Ib ≈ +50, Ia ≈ Ic ≈ −25 mA. That's a 50 mA vector pointing
+  along phase B, which double-checks the amplitude-invariant Park (Iq = peak phase current).
+
+![Current loop, free](img/current_loop_iq50_free.png)
+![Current loop, pinched](img/current_loop_iq50_pinched.png)
+
+### Firmware: velocity loop on top (cascade)
+- The velocity PI (every 1 ms in main) now outputs `iqTarget` in amps instead of volts. New gains, because
+  the old ones (0.3 / 3) were in volts: Kp 0.02, Ki 0.2, limit 0.3 A to start.
+- Step 0 → 10 rad/s, speed worked out from the capture's angle column:
+
+| Kp | Velocity filter τ | Peak | Dip after | Last 50 ms |
+|---|---|---|---|---|
+| 0.02 | 20 ms | ~20–25 | ~4 | ~9–10 |
+| 0.01 | 20 ms | 17.4 (+74 %) | 6.3 | not settled |
+| **0.01** | **5 ms** | **11.4 (+14 %)** | **9.4** | **10.0 ± 0.4** |
+| 0.02 | 5 ms | 11.5 | 7.8 | 9.7 ± 0.4, wobbly |
+
+- Halving Kp only made the swing slower, not smaller. The real problem was the **20 ms velocity filter**:
+  the PI was reacting to a speed 20 ms old, so it kept pushing after the rotor passed the target. Voltage
+  mode had back-EMF damping that hid this; current mode doesn't.
+- The encoder is read every 50 µs in the interrupt now, so a 5 ms filter still averages ~100 reads.
+  Changed `VEL_FILTER_TAU` 0.02 → 0.005 → on target in ~25 ms, 14 % overshoot.
+- Kept Kp 0.01 / Ki 0.2 / 5 ms. Pinch at 10 rad/s: speed held, Iq rose to ~0.15 A. No buzzing.
+- Tuned on a light rotor with the front housing off → retune once the gearbox is back on.
+
+![Velocity step, 20 ms vs 5 ms filter](img/velocity_step_filter_compare.png)
+
+**Bugs caught by reading the file before flashing**
+- The `vd = L_TEST_VD` step was outside `if (L_TEST)`: normal runs would have had 1 V on the d-axis
+  forever (~350 mA of heat, no torque).
+- The normal every-20th capture was replaced instead of split into a test/normal if/else.
+- A stray paste inside a comment.
+
+### Lessons
+- No datasheet value? Measure it in the system. A voltage step with the rotor locked by physics (d-axis)
+  gave L in one capture.
+- Gains from a model (Kp = L·ωc, Ki = R·ωc) worked on the first flash, with no trial and error.
+- When lowering a gain makes oscillation slower instead of smaller, look for delay in the loop. Here it
+  was the measurement filter.
+- A current loop is tested by holding the rotor: the current must stay the same whatever the load.
+- Calculate numbers from the raw capture instead of reading them off a plot.
+
+### Next
+- WARG: scope where the ADC sample lands in the PWM period (marker pin on the LED), then raise the
+  current-loop bandwidth and retune with the gearbox on.

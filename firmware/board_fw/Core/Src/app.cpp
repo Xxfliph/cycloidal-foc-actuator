@@ -215,7 +215,7 @@ volatile bool focRunning = false;
 volatile float vqCommand = 0.0f;
 volatile bool encoderFailed = false;
 uint8_t failedReads = 0;
-static constexpr uint32_t CAPTURE_START_CALLS = 40000;
+static constexpr uint32_t CAPTURE_START_CALLS = 59000;
 static constexpr uint8_t MAX_FAILED_READS = 20;
 volatile uint32_t isrCount = 0; //counts interrupt calls, for the every-20th capture
 volatile uint32_t dbgIsrMaxCycles = 0;
@@ -818,7 +818,11 @@ void app_main() {
 	FocController myFocController(vbus, 3.0f, 11);
 
 	PIController myPIController(0.3f, 3.0f, 2.0f);   // (kp, ki, outLimit) = your tuned dev-rig gains
-
+	
+	float VEL_KP = 0.01f;
+	float VEL_KI = 0.2f;
+	float VEL_IQ_LIMIT = 0.3f;
+	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //spped loop that uses current loop
 	
 
 	if(bootDriver(myDrv8316, myMotorDriver) != HAL_OK) {
@@ -927,10 +931,13 @@ void app_main() {
 	dbgStage = 2;
 	//variable declarations for FOC control
 	myPIController.reset();
+	myVelocityIqPI.reset();
+
+
+	static constexpr bool USE_VELOCITY_LOOP = true;
 
 	static constexpr float VQ = 1.0f;
 	static constexpr float IQ_TEST = 0.05f;
-	static constexpr bool USE_VELOCITY_LOOP = false;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
 	
@@ -983,12 +990,14 @@ void app_main() {
 			myMotorDriver.disable();
 			dbgStage = -3;
 			myPIController.reset();
+			myVelocityIqPI.reset();
 			stopForever(7);
 		}
 
 		if (overCurrent == true) {
 			myMotorDriver.disable();
 			myPIController.reset();
+			myVelocityIqPI.reset();
 			stopForever(9);
 		}
 
@@ -1017,7 +1026,12 @@ void app_main() {
 			float error = target - myEncoder.getVelocity();
 			vq = myPIController.update(error, dt);
 			if (USE_CURRENT_LOOP) {
-				iqTarget = IQ_TEST;
+				if(USE_VELOCITY_LOOP) {
+					iqTarget = myVelocityIqPI.update(error, dt);
+				}
+				else {
+					iqTarget = IQ_TEST;
+				}
 			}
 			else {
 				if (USE_VELOCITY_LOOP == true) {

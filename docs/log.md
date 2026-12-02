@@ -1618,6 +1618,146 @@ One entry per work session. Write what you did, what broke, and what you decided
 - A current loop is tested by holding the rotor: the current must stay the same whatever the load.
 - Calculate numbers from the raw capture instead of reading them off a plot.
 
+## Dec 1: CAN speed control, gearbox back on, and finding the bind
+
+### Firmware: speed commands over CAN
+- Until now CAN only ran in the bring-up loop (1 Hz heartbeat + echo). Now the motor loop takes its target
+  speed from the laptop.
+- **Command 0x201** (laptop → board, 8 bytes): [0] mode (0 stop, 1 run), [1–2] target speed as int16,
+  0.01 rad/s per count, low byte first. Clamped to ±30 rad/s. Frames with the wrong ID, length or mode are skipped.
+- **Heartbeat 0x701** (board → laptop, every 100 ms): counter, state (stopped / running / timeout),
+  measured speed, target in use (both 0.01 rad/s), Iq in mA.
+- **Safety timeout:** no valid command for 250 ms → stop. The laptop sends every 50 ms, so 5 frames in a
+  row have to go missing. Stop = Iq target 0 (coast): the driver stays on, nothing brakes into the charger.
+- `readCanCommand()` empties the RX queue every pass; `sendMotorHeartBeat()` checks for a free TX slot
+  first, so an unplugged laptop can't make the loop wait. Speed PI reset whenever it goes into "running".
+- `USE_CAN_TARGET = false` brings back the hard-coded 3 s step, for captures.
+
+### Host: `host/velocity_cmd.py`
+- python-can over the ESP32 slcan bridge. `struct.pack("<Bh5x", ...)` builds the command,
+  `struct.unpack("<BBhhh", ...)` decodes the heartbeat.
+- Runs a sequence (0 → 10 → −5 → 0 rad/s → stop), prints every heartbeat, flags lost ones (counter jumps).
+- `try`/`finally`: Ctrl+C still sends a stop frame and closes the COM port.
+
+**Results (front housing off):**
+
+| Target | Speed | Iq |
+|---|---|---|
+| 10 rad/s | 10.17 ± 0.38 | 29 ± 9 mA |
+| −5 rad/s | −4.95 ± 0.90 | −25 ± 12 mA |
+
+- New target reached within one heartbeat (< 100 ms). Ctrl+C → coasts at once.
+  Pulled the CAN cable mid-run → coasted within 0.25 s, plugged back in → spun up again.
+
+### Gearbox back on: stall, and one unexplained restart
+- With the front housing on, it reached 10 rad/s for half a second, then **stalled with Iq pinned at
+  0.3 A** (the speed loop's current limit). The old voltage-mode loop got through on Nov 26 because its
+  2 V limit allows ~0.7 A stalled. → limit raised to **0.6 A**.
+- In that stalled run the **board restarted once** (heartbeat counter jumped back to 0). None of my stop
+  paths restart the board, so I added `dbgResetFlags` = `RCC->CSR` at boot (watchdog / brown-out /
+  software / pin). Hasn't happened again yet.
+- ISR worst case with the current PIs in: **5913 cycles = 34.8 µs** of 50 µs.
+
+### Retuning the speed loop
+- With the housing on, the speed dipped **once per motor turn** (pattern repeats every 0.63 s = one rev at
+  10 rad/s), with Iq spikes up to 409 mA.
+- Current mode is much softer against load than my old voltage mode: Kp 0.01 adds 0.01 A per rad/s lost,
+  voltage mode effectively added ~0.13 A per rad/s (Kp / R + back-EMF).
+- CAN runs, 15 s at 10 rad/s, housing on:
+
+| Kp / Ki | Speed | Iq (max) |
+|---|---|---|
+| 0.01 / 0.2 | 9.94 ± 2.91 (1.3 … 20.4) | 168 ± 49 mA (409) |
+| 0.03 / 0.6 | 10.03 ± 1.01 | 145 ± 38 (290) |
+| 0.06 / 1.2 | 10.23 ± 0.49 | 124 ± 40 (286) |
+
+- But the step capture showed Kp 0.06 **rings at ~70 Hz**: +115 % overshoot with the 5 ms filter, +48 %
+  with 2 ms, and it kept ringing **with the housing off too** → too stiff for the loop's own delays
+  (1 ms speed update, 300 Hz current loop). The 10 Hz heartbeat couldn't show it (a 70 Hz wobble sampled
+  at 10 Hz just looks like scatter).
+- Kp 0.03 / Ki 0.6 with a **2 ms velocity filter**: no ringing, 10 rad/s in ~30 ms, 9.97 ± 0.84 after.
+  **Kept: Kp 0.03, Ki 0.6, 0.6 A limit, 2 ms filter.** (Too stiff for a bare rotor: +27 % and wobbly.
+  The discs alone are enough load to calm it.)
+- Trap: a "baseline" capture with my old gains still had the new ones. Quick check: Iq right at a
+  0 → 10 rad/s step ≈ Kp × 10 (Kp 0.03 → ~300 mA, Kp 0.01 → ~100 mA). Mine read 291 mA, so the flash
+  hadn't gone through.
+
+### Finding the bind: removing parts one at a time
+- The front cover rocked once per motor turn and ground now and then. Grease didn't help.
+- Same 15 s CAN run (10 rad/s) for each setup:
+
+| Setup | Iq | Once-per-turn dip |
+|---|---|---|
+| Discs only | 32 ± 11 mA | none |
+| + carrier, no front housing | 76 ± 12 mA | weak |
+| + front housing, no carrier | 59 ± 23 mA | weak |
+| Everything, front-housing screws **snug** | **165 ± 74 mA (max 377)** | **strong** |
+| Everything, screws **½ turn loose** | **63 ± 25 mA (max 124)** | weak |
+
+- Tightening the screws while it ran: loose **40–80 mA**, **90–115 mA** as they grip, **100–300 mA** tight.
+- Each part on its own is fine. Only the carrier and the front housing together bind, and only when the
+  screws are tight. Tightening pulls `housing_front` off the motor axis, the carrier's bearing sits in it,
+  and the carrier dowels get dragged sideways in the disc holes once per cam turn.
+- With the output bearing out, the carrier floats around in the disc holes. That's normal: the dowels only
+  carry torque, the bearing does the centring. So the output axis depends entirely on `housing_front` being
+  lined up, and nothing lines it up (M3 screws in Ø3.4 holes).
+- Other things found along the way:
+  - **cam_1's countersunk screw heads stood 0.5–0.7 mm proud and scraped bearing A.** The "countersink"
+    was a 1.0 × 45° chamfer → Ø4.8 at the top; the head is Ø4.7 and holes print ~0.3 small, so the head
+    sat on the rim. And the screws (9.7 long) bottom out in the rotor with the head exactly flush, so no
+    countersink could have sunk them.
+  - Cam plug stub < 2.4 above the rotor → not crooked, not the cause.
+  - Loosening cam_2's M3 → no change.
+  - Disc B's top face scrubs the cavity ceiling when the housing is tight (constant, not once per turn)
+    → sand ~0.15 off.
+  - Swapping the two discs made it better → one disc is worse in the front position.
+- Raw logs in `docs/data/can_runs_dec1/`.
+
+### A "new noise" that was just loose screws
+- Partway through, the motor started sounding different. 1 ms captures showed Iq bumps every **28 ms** at
+  10 rad/s: 2× the electrical frequency, 22 per motor turn, with the speed dropping first.
+- Cause: the **motor's stator screws on the PCB side had come loose**. Tightened → fixed.
+
+### The fix: a register band
+- Both housings measured **73.7–73.8** across the joint (Ø74 nominal), so one band size fits both.
+- My old thin coupon rings (2 mm wall) flexed too much to trust. Instead I printed the **band itself in
+  3 sizes**: bore **74.05 / 74.15 / 74.25** (1/2/3 dots), 5 mm wall, 10 tall (5 mm on each housing),
+  0.5 mm lead-in chamfers. I keep the smallest one that slides onto both housings with thumb pressure and
+  doesn't rock.
+- My housing_rear inserts are flush but not dead straight (sharp iron tip, nudged by eye). So I'm opening
+  `housing_front`'s screw holes from Ø3.4 to ~Ø3.8–4.0: the band centres, the screws only clamp.
+- Until it's in: front screws ½ turn loose.
+
+### cam_1 v2
+- Chamfer **1.0 → 1.4 × 45°** (Ø5.6 at the top) and access pockets **Ø5 → Ø5.6**. Everything else is the same.
+- The head should now sit ~0.3 below the flange, leaving ~0.8 mm under bearing A, **once the screws are
+  shortened** to 8.9 (or swapped for M2.5 × 8). Otherwise they still bottom out at flush.
+- Printed on the same plate as the bands (0.16 mm; walls/infill set per object in Bambu Studio).
+
+**Bugs caught by reading the file before flashing**
+- Mode check `!= STOP || != RUN` — always true, every command would have been rejected.
+- Speed bytes read from [1]/[0] instead of [2]/[1] (the mode byte was being used as the low byte).
+- Skipped frames used `return HAL_ERROR` instead of `continue`, which would have left good commands in the queue.
+- The CAN-target block kept the old step in both branches. Python: `{ }` around function bodies,
+  forgot to scale the speeds when decoding.
+
+### Lessons
+- Decide the safety behaviour first (timeout, what "stop" means), then the byte layout.
+- A 10 Hz log can hide a 70 Hz oscillation completely. Tune loops with the 1 ms capture, use the
+  heartbeat for long runs.
+- When a loop rings, check whether it rings without the load too before blaming the mechanics.
+- To find a mechanical problem, add one part at a time and measure the same thing each time.
+  Motor current is the measurement: it shows drag even when the speed loop hides it. But single 100 ms
+  readings scatter too much to judge small changes by eye: average a couple of seconds, or crank by hand
+  through cam_2's screw.
+- "No noise with the cover off" doesn't prove nothing rubs: the cover is what holds things down.
+- Size a countersink from the real head and the printer's shrink, and check the screw doesn't bottom out first.
+- Heat-set inserts: press in ¾ with the iron, then push flush with something flat.
+- A bearing in one housing only lines up with a motor in the other if something locates the two housings
+  together. Screws in clearance holes don't.
+
 ### Next
-- WARG: scope where the ADC sample lands in the PWM period (marker pin on the LED), then raise the
-  current-loop bandwidth and retune with the gearbox on.
+- Fit the band, rebuild cam_1, CAN run with the front screws firm (target ≈ the ½-turn-loose numbers).
+- Check why bearings A/B rub when cam_2 is tightened.
+- Then a step capture with the gearbox, a target ramp for smooth CAN speed changes, the demo video,
+  a light tidy and the README.

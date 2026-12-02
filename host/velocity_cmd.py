@@ -3,7 +3,7 @@ import time
 import can
 
 # 1. constants
-CHANNEL = "COM8"
+CHANNEL = "COM9"
 CMD_ID = 0x201
 HB_ID = 0x701
 VEL_SCALE = 0.01
@@ -20,7 +20,7 @@ def decode_heartbeat(data):
     return counter, state, vel_counts * VEL_SCALE, target_counts * VEL_SCALE, iq
 
 # 4. SEQUENCE list
-SEQUENCE = [(2, 1, 0.0), (5, 1, 10.0), (5, 1, -5.0), (3, 1, 0.0), (2, 0, 0.0)]
+SEQUENCE = [(2, 1, 0.0), (15, 1, 10.0), (2, 0, 0.0)]
 def main():
     bus = can.Bus(interface="slcan", channel=CHANNEL, bitrate=1000000)
     last_counter = None

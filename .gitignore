@@ -39,3 +39,5 @@ Status Report.Txt
 Thumbs.db
 desktop.ini
 .vscode/
+
+host/*.txt

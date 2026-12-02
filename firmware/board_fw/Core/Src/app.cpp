@@ -207,7 +207,8 @@ volatile float dbgIcommon = 0.0f;
 
 volatile float dbgId = 0.0f;
 volatile float dbgIq = 0.0f;
-volatile int dbgStopCode = 0;      // which stop the board ended in (0 = still running), see stopForever()
+volatile int dbgStopCode = 0; // which stop the board ended in (0 = still running), see stopForever()
+volatile uint32_t dbgResetFlags = 0;// RCC->CSR copied at boot: why the chip last reset
 
 static constexpr int CAPTURE_LEN = 200;
 volatile float capture[CAPTURE_LEN][6]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle, column 5 = id, column 6 = iq
@@ -875,6 +876,8 @@ void app_main() {
 
 	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // turn on the debug/trace block DWT lives in
 	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;              // start the cycle counter
+	dbgResetFlags = RCC->CSR;          // why the chip last reset
+	RCC->CSR |= RCC_CSR_RMVF;          // clear the flags so the next reset is recorded fresh
 
 	static constexpr bool RUN_MOTOR = true;
 	static constexpr float VBUS_MIN = 8.0f;
@@ -921,9 +924,9 @@ void app_main() {
 
 	PIController myPIController(0.3f, 3.0f, 2.0f);   // (kp, ki, outLimit) = your tuned dev-rig gains
 	
-	float VEL_KP = 0.01f;
-	float VEL_KI = 0.2f;
-	float VEL_IQ_LIMIT = 0.3f;
+	float VEL_KP = 0.03f;
+	float VEL_KI = 0.6f;
+	float VEL_IQ_LIMIT = 0.6f;
 	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //spped loop that uses current loop
 	
 
@@ -1037,12 +1040,11 @@ void app_main() {
 
 
 	static constexpr bool USE_VELOCITY_LOOP = true;
-
 	static constexpr float VQ = 1.0f;
 	static constexpr float IQ_TEST = 0.05f;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
-	static constexpr bool USE_CAN_TARGET = true;     // false = old hard-coded step (for captures)
+	static constexpr bool USE_CAN_TARGET = false; // false = old hard-coded step (for captures)
 	static constexpr uint32_t CMD_TIMEOUT_MS = 250;
 	static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
 	

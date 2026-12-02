@@ -39,7 +39,7 @@ private:
 	static constexpr int32_t FULL_TURN = 16384;
 	static constexpr float COUNTS_PER_REV = 16384.0f;
 	static constexpr float TWO_PI = 6.2831853f;
-	static constexpr float VEL_FILTER_TAU = 0.005f;
+	static constexpr float VEL_FILTER_TAU = 0.002f;
 
 	//0b1000011 because that is what the MT6701 data sheet says: x^6 + x + 1. This is equivalent
 	//to 0b1000011 (1s in the position of the exponent in the polynomial)

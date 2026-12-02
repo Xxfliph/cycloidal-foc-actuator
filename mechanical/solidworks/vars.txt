@@ -13,7 +13,7 @@
 "m25_clr" = 2.8
 "m25_head" = 5
 "insert_hole" = 4.4
-"csk" = 0.6
+"csk" = 1.4
 "peg_d" = 3.0
 "plug_d" = 8.6
 "peg_clr" = 0.18

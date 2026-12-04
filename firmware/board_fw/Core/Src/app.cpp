@@ -46,6 +46,14 @@ static constexpr uint8_t STATE_STOPPED = 0;   // stop command received
 static constexpr uint8_t STATE_RUNNING = 1;
 static constexpr uint8_t STATE_TIMEOUT = 2;   // no valid command for 250 ms
 
+static constexpr uint8_t MODE_POSITION = 2;
+static constexpr float CMD_ANGLE_SCALE = 0.01f;
+static constexpr float MAX_TARGET_ANGLE = 180.0f;
+static constexpr float DEG_TO_RAD = 0.017453293f;
+static constexpr float GEAR_RATIO = 10.0f;
+static constexpr float OUTPUT_DIR = -1.0f;
+static constexpr float POS_KP = 10.0f;
+
 /*
  * Runs automatically when PB11 (DRV_FAULT = DRV8316 nFAULT) goes from high to low.
  * Chain: PB11 falls -> EXTI15_10_IRQHandler (stm32g4xx_it.c) -> HAL_GPIO_EXTI_IRQHandler
@@ -207,6 +215,7 @@ volatile float dbgIcommon = 0.0f;
 
 volatile float dbgId = 0.0f;
 volatile float dbgIq = 0.0f;
+volatile float dbgOutAngle = 0.0f; // output angle (deg) from the zero
 volatile int dbgStopCode = 0; // which stop the board ended in (0 = still running), see stopForever()
 volatile uint32_t dbgResetFlags = 0;// RCC->CSR copied at boot: why the chip last reset
 
@@ -785,8 +794,9 @@ HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
 	return HAL_OK;
 }
 
-// comment: what it does, 0x201 layout, why invalid frames are skipped
-HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, uint32_t& lastCmdMs) {
+
+
+HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& maxSpeed, uint32_t& lastCmdMs) {
 	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
 		FDCAN_RxHeaderTypeDef rxHeader;	
 		uint8_t rxData[8];
@@ -804,25 +814,53 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, uint32_t& last
 			continue;
 		}
 
-		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN) {
+		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN && rxData[0] != MODE_POSITION) {
 			continue;
 		}
 
 		uint16_t joined = static_cast<uint16_t>(rxData[2] << 8) | static_cast<uint16_t>(rxData[1] << 0);
 
 		int16_t raw = static_cast<int16_t>(joined);
-		float vel = raw * CMD_VEL_SCALE;
 
-		//clamp the velocity
-		if (vel > MAX_TARGET_VEL) {
-			vel = MAX_TARGET_VEL;
+
+		if (rxData[0] == MODE_POSITION) {
+			float angle = raw * CMD_ANGLE_SCALE;
+			if (angle > MAX_TARGET_ANGLE) {
+				angle = MAX_TARGET_ANGLE;
+			}
+			else if (angle < -MAX_TARGET_ANGLE) {
+				angle  = - MAX_TARGET_ANGLE;
+			}
+			joined = static_cast<uint16_t>(rxData[4] << 8) | static_cast<uint16_t>(rxData[3] << 0);
+
+			int16_t rawSpeed = static_cast<int16_t>(joined);
+			float speed = rawSpeed * CMD_VEL_SCALE;
+
+			if (speed > MAX_TARGET_VEL) {
+				speed = MAX_TARGET_VEL;
+			}
+
+			if (speed <= 0.0f) {
+				continue;
+			}
+
+			targetAngle = angle;
+
+			maxSpeed = speed;
 		}
-		else if (vel < -MAX_TARGET_VEL) {
-			vel = -MAX_TARGET_VEL;
+		else {
+			float vel = raw * CMD_VEL_SCALE;
+			//clamp the velocity
+			if (vel > MAX_TARGET_VEL) {
+				vel = MAX_TARGET_VEL;
+			}
+			else if (vel < -MAX_TARGET_VEL) {
+				vel = -MAX_TARGET_VEL;
+			}
+			targetVel = vel;
 		}
 
 		mode = rxData[0];
-		targetVel = vel;
 		lastCmdMs = HAL_GetTick();
 	}
 
@@ -1040,11 +1078,11 @@ void app_main() {
 
 
 	static constexpr bool USE_VELOCITY_LOOP = true;
-	static constexpr float VQ = 1.0f;
+	static constexpr float VQ = 1.0f;	
 	static constexpr float IQ_TEST = 0.05f;
 	static constexpr float STEP_VEL = 10.0f;
 	static constexpr uint32_t STEP_DELAY_MS = 3000;
-	static constexpr bool USE_CAN_TARGET = false; // false = old hard-coded step (for captures)
+	static constexpr bool USE_CAN_TARGET = true; // false = old hard-coded step (for captures)
 	static constexpr uint32_t CMD_TIMEOUT_MS = 250;
 	static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
 	
@@ -1082,6 +1120,8 @@ void app_main() {
 
 	uint8_t cmdMode = MODE_STOP;
 	float cmdVel = 0.0f;
+	float cmdAngle = 0.0f;
+	float cmdMaxSpeed = 0.0f;
 	uint32_t lastCmdMs = HAL_GetTick();
 	uint8_t state = STATE_STOPPED;
 	uint8_t prevState = STATE_STOPPED;
@@ -1090,6 +1130,8 @@ void app_main() {
 
 	idController.reset();
 	iqController.reset();
+
+	float zeroAngle = myEncoder.getMultiTurnAngle();
 
 	dbgStage = 3;
 	focRunning = true;
@@ -1118,12 +1160,12 @@ void app_main() {
 
 		HAL_IWDG_Refresh(&hiwdg);
 
-		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, lastCmdMs);
+		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, cmdAngle, cmdMaxSpeed, lastCmdMs);
 
 		if (HAL_GetTick() - lastCmdMs > CMD_TIMEOUT_MS) {
 			state = STATE_TIMEOUT;
 		}
-		else if (cmdMode == MODE_RUN) {
+		else if (cmdMode == MODE_RUN || cmdMode == MODE_POSITION) {
 			state = STATE_RUNNING;
 		}
 		else {
@@ -1153,9 +1195,24 @@ void app_main() {
 		if (elapsed > CYCLES_PER_MS) {
 			oldTime = newTime;
 
+			float motorAngle = myEncoder.getMultiTurnAngle() - zeroAngle;
+			dbgOutAngle = OUTPUT_DIR * motorAngle / GEAR_RATIO / DEG_TO_RAD;
+
 			if (USE_CAN_TARGET) {
 				if (state == STATE_RUNNING) {
-					target = cmdVel;
+					if (cmdMode == MODE_POSITION) {
+						float motorTarget = OUTPUT_DIR * GEAR_RATIO * cmdAngle * DEG_TO_RAD;
+						target = POS_KP * (motorTarget - motorAngle);
+						if (target > cmdMaxSpeed) {
+							target = cmdMaxSpeed;
+						}
+						else if (target < -cmdMaxSpeed) {
+							target = -cmdMaxSpeed;
+						}
+					}
+					else {
+						target = cmdVel;
+					}
 				}
 				else {
 					target = 0.0f;

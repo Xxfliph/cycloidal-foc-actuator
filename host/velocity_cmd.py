@@ -2,7 +2,7 @@ import struct
 import time
 import can
 
-# 1. constants
+
 CHANNEL = "COM9"
 CMD_ID = 0x201
 HB_ID = 0x701
@@ -10,17 +10,22 @@ VEL_SCALE = 0.01
 SEND_PERIOD = 0.05
 STATE_NAMES = {0: "stopped", 1: "running", 2: "timeout"}
 
-# 2. make_command(mode, vel)
+#make_command(mode, vel)
 def make_command(mode, vel):
     return struct.pack("<Bh5x", mode, round(vel / VEL_SCALE))
 
-# 3. decode_heartbeat(data)
+#decode heartbeat (the data)
 def decode_heartbeat(data):
     counter, state, vel_counts, target_counts, iq = struct.unpack("<BBhhh", data)
     return counter, state, vel_counts * VEL_SCALE, target_counts * VEL_SCALE, iq
 
-# 4. SEQUENCE list
-SEQUENCE = [(2, 1, 0.0), (15, 1, 10.0), (2, 0, 0.0)]
+#motor sequence list
+SEQUENCE = [
+    (3, 1, 0.0),
+    (8, 1, 0.3),
+    (2, 0, 0.0),
+]
+
 def main():
     bus = can.Bus(interface="slcan", channel=CHANNEL, bitrate=1000000)
     last_counter = None

@@ -259,6 +259,10 @@ static constexpr float CURRENT_LIMIT_V = 3.0f;
 volatile float iqTarget = 0.0f;
 volatile float dbgVd = 0.0f;
 volatile float dbgVq = 0.0f;
+static constexpr float VQ_AVG_ALPHA = 0.0001f;
+volatile float dbgVqAvg = 0.0f;
+volatile float dbgIqAvg = 0.0f;
+
 PIController idController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
 PIController iqController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
 
@@ -650,6 +654,8 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 			vq = iqController.update(iqTarget - iq, CURRENT_DT);
 			dbgVd = vd;
 			dbgVq = vq;
+			dbgVqAvg += VQ_AVG_ALPHA * (vq - dbgVqAvg);
+			dbgIqAvg += VQ_AVG_ALPHA * (iq - dbgIqAvg);
 		} 
 	}
 	uint32_t t2 = DWT->CYCCNT;

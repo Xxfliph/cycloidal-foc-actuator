@@ -316,7 +316,7 @@ One entry per work session. Write what you did, what broke, and what you decided
 - JST GH side-entry: the small signal pads are at the back and the opening is on the big-tab side (JST datasheet).
   J2/J3 were facing inward at first → rotated 180°.
 
-### Placement review (Claude, independent; full write-up in the project doc `pcb-placement-review.md`)
+### Placement review (Claude).
 - Mounting-hole keepouts were drawn inside the holes (r 1.2 < hole r 1.35), so they protected nothing. Measured the screw
   heads (Ø4.7) → keepouts now r 2.8. Moved Q1 (its VM pad was under the screw head), TP1 and J3 off the holes.
 - DRV8316 pins 5–8 (SW, CPL, CPH, CP) couldn't all be routed on top: C13 sat right in front of SW. Changed C13 to 0402

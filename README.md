@@ -6,7 +6,7 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 
 **Highlights**
 - **0.54 N·m** peak static torque at 1.2 A; lifts **480 g at 80 mm**
-- **0.17° backlash** (≈ 10 arcmin) from a printed PETG cycloidal stage
+- **0.16–0.53° backlash** (≈ 10–32 arcmin, depending on output angle) from a printed PETG cycloidal stage
 - **20 kHz FOC** in the ADC interrupt: 34 µs worst case of a 50 µs period
 - Current, velocity and position loops in cascade, controlled over **CAN at 1 Mbit/s** with a 250 ms dead-man timeout
 - Custom STM32G431 + DRV8316 board, from first power-up to closed-loop motor control in 4 days
@@ -18,6 +18,8 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 | | Value | How it was measured |
 |---|---|---|
 | Gear ratio | 10:1, two-disc cycloidal | design |
+| Mass | 299 g (motor, gearbox, board; arm off) | kitchen scale |
+| Torque density | 1.8 N·m/kg (peak) | 0.54 N·m / 0.299 kg |
 | Peak static torque | 0.54 N·m at 1.2 A | arm pushing on a kitchen scale, r ≈ 84 mm |
 | Continuous static torque | ≈ 0.24 N·m at 0.6 A | linear fit |
 | Peak lift | 480 g at 80 mm ≈ 0.38 N·m | hanging mass, 1.2 A limit |
@@ -25,8 +27,9 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 | Output torque constant | 0.47–0.49 N·m/A | fit |
 | Motor torque constant | 0.067 N·m/A | back-EMF |
 | Gearbox efficiency | 65–70 % at working loads | $K_{out} / (10\,K_t)$ |
-| Backlash | 0.17° | 525 mm rod, calipers |
+| Backlash | 0.16–0.53° (typically 0.3–0.4°), varies with output angle | motor holding, rod tip pushed each way at 525 mm, calipers |
 | Repeatability | ≈ 0.1° | 10 returns, pencil marks at 525 mm |
+| Backdrive torque | ≈ 0.06 N·m (0.09 N·m at tight spots) | weights on the 80 mm arm, motor unpowered |
 | Max output speed | ≈ 52 rpm | limited by the 3 V voltage clamp |
 | Velocity step response | ~4 ms rise, 13 % first overshoot | RAM capture at 1 kHz |
 | No-load drag | 57 mA at 10 rad/s (motor) | Iq |
@@ -142,9 +145,11 @@ All five points sit within 3 % of one line, and a line fitted to the 0.3–0.6 A
 
 ![Velocity step](docs/img/velocity_step.png)
 
-**Backlash and repeatability.** A 525 mm rod on the output, pencil marks measured with calipers: 1.52 mm between approach directions = 0.17°; 10 returns to the same target all land within one 0.94 mm mark.
+**Backlash and repeatability.** A 525 mm rod on the output, pencil marks measured with calipers. Backlash, with the motor holding position and the rod tip pushed gently each way: 1.5 mm at the best spot (0.16°), 2.8–3.5 mm at most positions (0.31–0.38°) and 4.9 mm at the worst (0.53°). Commanding the same target from either side gives the same gaps, so the play is in the gearbox, not the position loop. Backlash that changes with output angle points to runout in the output stage (pin circle or output pins not quite concentric). Repeatability, same-direction returns: 10 returns to the same target all land within one 0.94 mm mark (≈ 0.1°).
 
 <!-- Repeatability clip and pencil-mark photo go here -->
+
+**Backdrive.** Motor unpowered, weights hung on the arm at 80 mm until the output turned. It is backdrivable in both directions at about 0.06 N·m (75 g), 11 % of peak torque. Once per motor turn (10 times per output turn) there is a tight spot that needs about 0.09 N·m (115 g) to pass, so the extra friction comes from a part turning with the motor (cams or their bearings), not the output side. For comparison, a machined 10:1 cycloidal quasi-direct drive with a much stronger motor backdrives at about 2 % of peak; the gap here is mostly the gimbal motor's low peak torque, printed-gear friction and motor cogging.
 
 **Heating.** The motor is fully enclosed, so temperature comes from winding resistance (copper +0.39 %/°C, from the drift in Vq at constant Iq): +8 °C after 5 min stalled at 0.6 A, τ ≈ 13 min, steady state ≈ +25 °C.
 
@@ -154,7 +159,7 @@ All five points sit within 3 % of one line, and a line fitted to the 0.3–0.6 A
 
 $$\eta = \frac{K_{out}}{10\,K_t} \approx 65\text{–}70\ \%$$
 
-**Compared with other printed cycloidals:** backlash is better than typical hobby prints (~0.8–2.5°), efficiency is typical, and torque is lower because of the gimbal motor, not the gearbox.
+**Compared with other printed cycloidals:** backlash, even at its worst spot, is better than typical hobby prints (~0.8–2.5°), efficiency is typical, and torque is lower because of the gimbal motor, not the gearbox.
 
 ---
 

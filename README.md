@@ -2,7 +2,7 @@
 
 A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custom 4-layer driver PCB, and my own field-oriented control firmware in C++ on an STM32G4, commanded over CAN from Python.
 
-<!-- Hero GIF goes here (arm lifting a weight): ![Actuator lifting a weight](docs/img/hero.gif) -->
+![Position control over CAN: moves to 0°, ±45° and ±90° (1.6× speed)](docs/img/position_demo.gif)
 
 **Highlights**
 - **0.54 N·m** peak static torque at 1.2 A; lifts **480 g at 80 mm**
@@ -59,11 +59,15 @@ Control is a cascade: **position (output) → velocity (motor) → Id/Iq current
 - GM3506 gimbal motor: chosen for low cost, smooth low-speed FOC and a hollow shaft that holds the encoder magnet.
 - The driver PCB mounts on the back of the motor.
 
+![Print iterations](docs/img/iterations.jpg)
+
+*Print iterations behind the final build: disc profiles and clearances, cams, the register bands I tested and dropped, and an earlier rear housing.*
+
 ---
 
 ## Electronics
 
-<!-- PCB photos go here: ![Driver board](docs/img/pcb.png) -->
+![Driver board, labelled](docs/img/pcb.jpg)
 
 - 4-layer board, designed in Altium, factory-assembled by JLCPCB.
 - **STM32G431** (170 MHz, FPU) · **DRV8316** 3-phase driver with integrated FETs and current-sense amplifiers · **MT6701** magnetic encoder over SSI · CAN transceiver.
@@ -141,13 +145,19 @@ All five points sit within 3 % of one line, and a line fitted to the 0.3–0.6 A
 
 **Lift test.** Hanging masses at 80 mm, ±23° sweeps: 210 g at the 0.6 A continuous limit, 480 g at 1.2 A. At the same current, lifting gives only 60–70 % of the static push torque, because friction grows with load (~0.06 A unloaded → ~0.3 A at 330 g).
 
+<img src="docs/img/lift_demo.gif" width="300" alt="Lifting a hanging mass at 80 mm">
+
+*Lifting near the torque limit (1.5× speed). The jerky motion is stick-slip: printed-gear friction grows with load, so the output sticks, the velocity loop winds up, and it breaks free.*
+
 **Velocity step.** 0 → 10 rad/s with the gearbox on: ~4 ms to reach 9 rad/s and 13 % first overshoot, then 9.7 ± 0.8 rad/s. The remaining ±1.5 rad/s wobble is not explained yet: its frequency content (about 30 and 60–70 Hz) is close to both the motor's 22-pole rate and the loop's own ringing frequency.
 
 ![Velocity step](docs/img/velocity_step.png)
 
 **Backlash and repeatability.** A 525 mm rod on the output, pencil marks measured with calipers. Backlash, with the motor holding position and the rod tip pushed gently each way: 1.5 mm at the best spot (0.16°), 2.8–3.5 mm at most positions (0.31–0.38°) and 4.9 mm at the worst (0.53°). Commanding the same target from either side gives the same gaps, so the play is in the gearbox, not the position loop. Backlash that changes with output angle points to runout in the output stage (pin circle or output pins not quite concentric). Repeatability, same-direction returns: 10 returns to the same target all land within one 0.94 mm mark (≈ 0.1°).
 
-<!-- Repeatability clip and pencil-mark photo go here -->
+<img src="docs/img/repeatability.gif" width="300" alt="Rod tip returning to the same pencil mark (3× speed)"> <img src="docs/img/test_rig.jpg" width="520" alt="Test rig: actuator clamped, 525 mm rod reaching a marking station">
+
+*Left: 0 → −5° → 0 returns, filmed from above (3× speed). Right: the rig, with the 525 mm rod running from the clamped actuator to the marking station.*
 
 **Backdrive.** Motor unpowered, weights hung on the arm at 80 mm until the output turned. It is backdrivable in both directions at about 0.06 N·m (75 g), 11 % of peak torque. Once per motor turn (10 times per output turn) there is a tight spot that needs about 0.09 N·m (115 g) to pass, so the extra friction comes from a part turning with the motor (cams or their bearings), not the output side. For comparison, a machined 10:1 cycloidal quasi-direct drive with a much stronger motor backdrives at about 2 % of peak; the gap here is mostly the gimbal motor's low peak torque, printed-gear friction and motor cogging.
 

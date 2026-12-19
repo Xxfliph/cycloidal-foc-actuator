@@ -1,12 +1,10 @@
 #include "tim.h"
 #include "app.h"
 #include "main.h"
-#include <cstdio>
 #include "foc_controller.h"
 #include "motor_driver.h"
 #include "encoder.h"
 #include "PIController.h"
-#include "usart.h"
 #include "Drv8316.h"
 #include "spi.h"
 #include "iwdg.h"
@@ -88,58 +86,25 @@ extern "C" void HAL_GPIO_EXTI_Callback(uint16_t pin)
 }
 
 /*
- * This function prints the fault fault flags in words.
- * Note that NPOR is opposite from other flags. For every other flag, 1 means there's a problem. For NPOR, 1 means
- * there's no problem. (the N before it stands for not).
- * printFaults() takes in 8 boxes from readFaults() and sends one line over UART that shows each flag by name with 0 or 1
- * Each value is extracted by shifting its position to 0, then "and"ing it with 1 (0b1) to keep only that box
+ * IC Status register (0) of the DRV8316, saved when the driver stops so it can be read in the debugger.
+ * | bit | 0     | 1  | 2   | 3                   | 4   | 5   | 6  |
+ * |-----|-------|----|-----|---------------------|-----|-----|----|
+ * |flag | FAULT | OT | OVP | NPOR (1 = normal)   | OCP | SPI | BK |
+ * For every flag except NPOR, 1 means a problem.
  */
-void printFaults(uint8_t faults) {
-	char msg[128];
-
-	uint8_t fault = (faults >> 0) & 0b1;
-	uint8_t ot = (faults >> 1) & 0b1;
-	uint8_t ovp	= (faults >> 2) & 0b1;
-	//NPOR is inverted: 1 = normal, 0 = power-on reset not cleared yet
-	uint8_t npor = (faults >> 3) & 0b1;
-	uint8_t ocp = (faults >> 4) & 0b1;
-	uint8_t spi	= (faults >> 5) & 0b1;
-	uint8_t bk = (faults >> 6) & 0b1;
-
-	int len = snprintf(msg, sizeof(msg), "FAULT=%d OT=%d OVP=%d NPOR=%d OCP=%d SPI=%d BK=%d\r\n", fault, ot, ovp, npor, ocp, spi, bk);
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-}
-
-//used to print each bit in a register (address is the register number, value is the value of a bit
-void printRegister(uint8_t address, uint8_t value) {
-	char msg[128];
-	int len = snprintf(msg, sizeof(msg), "reg %d = %d%d%d%d%d%d%d%d\r\n", address, (
-			value >> 7) & 0b1, (value >> 6) & 0b1, (value >> 5) & 0b1, (value >> 4) & 0b1,
-			(value >> 3) & 0b1, (value >> 2) & 0b1, (value >> 1) & 0b1, (value >> 0) & 0b1);
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-}
+volatile uint8_t dbgFaults = 0;
 
 HAL_StatusTypeDef bootDriver(Drv8316& drv, MotorDriver& motor) {
-	char msg[128];
-	int len = 0;
-
 	if (drv.init() != HAL_OK) {
-		len = snprintf(msg, sizeof(msg), "drv init failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
-	len =snprintf(msg, sizeof(msg), "drv init ok\r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
-	//outputs the entire state (8 bits) of registers 3 - 8.
+	//reads registers 3 - 8 as an SPI check (values can be watched in the debugger)
 	for(uint8_t address = 3; address <= 8; address++) {
 		uint8_t value = 0;
 		if (drv.readRegister(address, value) != HAL_OK) {
-			len = snprintf(msg, sizeof(msg), "read register failed\r\n");
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 			return HAL_ERROR;
 		}
-		printRegister(address, value);
 	}
 
 	motor.start();
@@ -150,39 +115,24 @@ HAL_StatusTypeDef bootDriver(Drv8316& drv, MotorDriver& motor) {
 	//read the current flags
 	uint8_t faults = 0;
 	if (drv.readFaults(faults) != HAL_OK) {
-		len =snprintf(msg, sizeof(msg), "read faults failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
-	len =snprintf(msg, sizeof(msg), "before clear: \r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-	printFaults(faults);
 
 	//resets all latched flags, then the chip re-checks everything. Any problem that still happening gets flagged again.
 	//flags whose cause is gone stay cleared
 	if (drv.clearFaults() != HAL_OK) {
-		len =snprintf(msg, sizeof(msg), "clear faults failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
 
 	//read the persisting flags that remained after clearFaults. The remaining flags are real issues.
 	if (drv.readFaults(faults) != HAL_OK) {
-		len =snprintf(msg, sizeof(msg), "read faults failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
-	len = snprintf(msg, sizeof(msg), "after clear: \r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-	printFaults(faults);
 
+	dbgFaults = faults;
 	if (((faults >> 0) & (0b1)) == 1) {
-		len =snprintf(msg, sizeof(msg), "fault still present, driver off\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
-	len =snprintf(msg, sizeof(msg), "drv ready\r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
 	return HAL_OK;
 }
@@ -267,9 +217,6 @@ PIController idController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
 PIController iqController(CURRENT_KP, CURRENT_KI, CURRENT_LIMIT_V);
 
 HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc) {
-	int len = 0;
-	char msg[128];
-
 	static constexpr float HOLD_VD = 2.5f;
 	float duty[3];
 
@@ -302,8 +249,6 @@ HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc
 	// All 3 tries failed -> the stored angle is not a real reading -> don't calibrate with it.
 	// Checked before the magnet status, because a failed read leaves that stale too.
 	if (readOk == false) {
-		len = snprintf(msg, sizeof(msg), "cal failed: encoder read\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		dbgStage = -1;
 		return HAL_ERROR;
 	}
@@ -318,8 +263,6 @@ HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc
 	 * Anything but 0 -> the angle can't be trusted.
 	 */
 	if (((enc.getMagStatus() >> 0) & 0b11) != 0) {
-		len = snprintf(msg, sizeof(msg), "cal failed: magnet status\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		dbgStage = -2;
 		return HAL_ERROR;
 	}
@@ -340,32 +283,7 @@ HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc
 	foc.computeDuties(0.0f, 0.0f, 0.0f, duty);
 	motor.setDuty(duty);
 
-	len = snprintf(msg, sizeof(msg), "cal ok offset=%d\r\n", static_cast<int>(offset * 1000.0f));
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-
 	return HAL_OK;
-}
-
-/*
- * Waits until the UART has finished sending a background (interrupt-driven) print.
- *
- * Why: HAL sends ONE line at a time, with no queue. HAL_UART_Transmit (blocking) first
- * checks huart1.gState. If a background line is still going out, it returns HAL_BUSY
- * right away and sends NOTHING -> the message is lost, not delayed.
- * The messages that matter most (why the motor stopped) are blocking prints,
- * so they wait here first.
- *
- * | huart1.gState           | meaning                             |
- * |-------------------------|-------------------------------------|
- * | HAL_UART_STATE_READY    | nothing being sent -> safe to print |
- * | anything else (BUSY_TX) | a line is still going out           |
- *
- * Longest wait: one plot line, ~32 chars x 87 us = ~2.8 ms (well under the 2 s watchdog).
- * Only called on the way to a stop, never in the normal control path.
- */
-void waitForUart() {
-	while (huart1.gState != HAL_UART_STATE_READY) {
-	}
 }
 
 /*
@@ -396,24 +314,15 @@ void stopForever(int code) {
 * Checked at the start of every pass. The callback already turned the driver off;
 * this part does the slow work the interrupt can't do:
 * 1. disable() -> sets the same pins through the class, so the object matches the hardware
-* 2. print that a fault happened
-* 3. read IC Status (register 0) over SPI3 and print each flag (OT, OVP, OCP, ...)
-*    -> tells us WHICH fault. NPOR is inverted (1 = normal).
-* 4. stop forever. The driver stays off until a reset.
+* 2. read IC Status (register 0) over SPI3 into dbgFaults -> tells us WHICH fault
+*    (read it in the debugger). NPOR is inverted (1 = normal).
+* 3. stop forever. The driver stays off until a reset.
 */
 void stopOnFault(Drv8316& drv, MotorDriver& motor) {
-	waitForUart();   // a plot line may still be sending -> wait, or the fault message is refused and lost
-	char msg[128];
 	motor.disable();
-	int len = snprintf(msg, sizeof(msg), "nFAULT: driver off (latched)\r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 	uint8_t faults = 0;
 	if (drv.readFaults(faults) == HAL_OK) {
-		printFaults(faults);
-	}
-	else {
-		len = snprintf(msg, sizeof(msg), "read faults failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+		dbgFaults = faults;
 	}
 	stopForever(8);
 }
@@ -622,8 +531,6 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 		}
 	}
 
-
-
 	float currents[3] = {0.0f, 0.0f, 0.0f};
 	float commonMode = 0.0f;
 	float id = 0.0f;
@@ -708,22 +615,12 @@ extern "C" void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef* hadc) {
 }
 
 HAL_StatusTypeDef startCan() {
-	char msg[128];
-	int len = 0;
-
 	if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_REJECT, FDCAN_REJECT_REMOTE, FDCAN_REJECT_REMOTE) != HAL_OK) {
-		len = snprintf(msg, sizeof(msg), "can filter failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;
 	}
 	if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK) {
-		len = snprintf(msg, sizeof(msg), "can start failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		return HAL_ERROR;	
 	}
-	
-	len = snprintf(msg, sizeof(msg), "can started\r\n");
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 	
 	return HAL_OK;
 }
@@ -800,8 +697,6 @@ HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
 	return HAL_OK;
 }
 
-
-
 HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& maxSpeed, uint32_t& lastCmdMs) {
 	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
 		FDCAN_RxHeaderTypeDef rxHeader;	
@@ -827,7 +722,6 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 		uint16_t joined = static_cast<uint16_t>(rxData[2] << 8) | static_cast<uint16_t>(rxData[1] << 0);
 
 		int16_t raw = static_cast<int16_t>(joined);
-
 
 		if (rxData[0] == MODE_POSITION) {
 			float angle = raw * CMD_ANGLE_SCALE;
@@ -927,14 +821,10 @@ void app_main() {
 	static constexpr float VBUS_MIN = 8.0f;
 	static constexpr float VBUS_MAX = 20.0f;
 
-	char msg[128];
-
 	// ADC self-calibration: measures the ADC's own small zero error (a few counts) and
 	// corrects every later reading. Must run once, before the ADC is first started.
 	// Covers all channels: vbus (regular) and SOA/SOB/SOC (injected).
 	if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK) {
-		int len = snprintf(msg, sizeof(msg), "adc cal failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(1);
 	}
 
@@ -943,12 +833,8 @@ void app_main() {
 	if (bootVbusStatus == HAL_ERROR) {
 		//HAL_TIMEOUT continues on purpose. The 8-20V check before calibration stops motor mode if VM
 		//never got above 8V
-		int len = snprintf(msg, sizeof(msg), "vbus read failed\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(2);
 	}
-	int len = snprintf(msg, sizeof(msg), "vbus mV=%d\r\n", static_cast<int>(vbus * 1000.0f));
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
 	/*
 	* Drv8316 class configures the chip and reads its status. It talks through SPI
@@ -959,7 +845,6 @@ void app_main() {
 	Drv8316 myDrv8316(&hspi3, DRV_CS_GPIO_Port, DRV_CS_Pin);
 	MotorDriver myMotorDriver(&htim1, DRV_OFF_GPIO_Port, DRV_OFF_Pin, PHASE_EN_GPIO_Port, PHASE_EN_Pin);
 	
-
 	Encoder myEncoder(&hspi2, ENC_CS_GPIO_Port, ENC_CS_Pin);
 	
 	__HAL_SPI_ENABLE(&hspi2);
@@ -973,11 +858,8 @@ void app_main() {
 	float VEL_IQ_LIMIT = 0.6f;
 	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //spped loop that uses current loop
 	
-
 	if(bootDriver(myDrv8316, myMotorDriver) != HAL_OK) {
 		myMotorDriver.disable();
-		int len =snprintf(msg, sizeof(msg), "boot failed, driver off\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(3);
 	}
 
@@ -997,15 +879,11 @@ void app_main() {
 
 	if (measureCurrentOffsets(currentOffsets) != HAL_OK) {
 		myMotorDriver.disable();
-		int len = snprintf(msg, sizeof(msg), "current offsets failed, driver off\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(4);
 	}
-	len = snprintf(msg, sizeof(msg), "offsets A=%d B=%d C=%d\r\n", static_cast<int>(currentOffsets[0]), static_cast<int>(currentOffsets[1]), static_cast<int>(currentOffsets[2]));
-	HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
 	if (startCan() != HAL_OK) {
-		//startCan() already prints the failure and the blink loop carries on
+		//no heartbeat on the laptop shows a CAN failure; the blink loop carries on
 	}
 
 	focPtr = &myFocController;
@@ -1024,8 +902,6 @@ void app_main() {
 			HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
 			HAL_Delay(1000);
 
-			int len = snprintf(msg, sizeof(msg), "blink %d\r\n", counter);
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 			counter++;
 
 			HAL_StatusTypeDef encStatus = myEncoder.update();
@@ -1043,28 +919,19 @@ void app_main() {
 				dbgIsum = dbgIa + dbgIb + dbgIc;
 			}
 
-			len = snprintf(msg, sizeof(msg), "enc status=%d count=%d mag=%d\r\n", static_cast<int>(encStatus), myEncoder.getRawCount(), myEncoder.getMagStatus());
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
-
 			float vbusNow = 0.0f;
-			HAL_StatusTypeDef vbusStatus = readVbus(vbusNow);
+			readVbus(vbusNow);
 			dbgVbus = vbusNow;
-			len = snprintf(msg, sizeof(msg), "vbus status=%d mV=%d\r\n", static_cast<int>(vbusStatus), static_cast<int>(vbusNow * 1000.0f));
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 
 			HAL_StatusTypeDef rxStatus = pollCanRx(lastCmd); //a failure will show up as the echo freezing in python
 			dbgCanRxStatus = static_cast<int>(rxStatus);
 
-			HAL_StatusTypeDef canStatus = sendHeartBeat((counter >> 0) & 0b11111111, vbusNow, myEncoder, lastCmd);
-			len = snprintf(msg, sizeof(msg), "can tx status=%d\r\n", static_cast<int>(canStatus));
-			HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
+			sendHeartBeat((counter >> 0) & 0b11111111, vbusNow, myEncoder, lastCmd);
 		}
 	}
 
 	if (vbus < VBUS_MIN || vbus > VBUS_MAX ) {
 		myMotorDriver.disable();
-		int len = snprintf(msg, sizeof(msg), "vbus out of range, driver off\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(5);
 	}
 
@@ -1073,15 +940,12 @@ void app_main() {
 	// watchdog fed so the chip doesn't reset and try again on its own.
 	if (calibrate(myFocController, myMotorDriver, myEncoder) != HAL_OK) {
 		myMotorDriver.disable();
-		int len = snprintf(msg, sizeof(msg), "cal failed, driver off\r\n");
-		HAL_UART_Transmit(&huart1, reinterpret_cast<uint8_t*>(msg), len, 10);
 		stopForever(6);
 	}
 	dbgStage = 2;
 	//variable declarations for FOC control
 	myPIController.reset();
 	myVelocityIqPI.reset();
-
 
 	static constexpr bool USE_VELOCITY_LOOP = true;
 	static constexpr float VQ = 1.0f;	
@@ -1101,25 +965,6 @@ void app_main() {
 	static constexpr uint32_t CYCLES_PER_MS = 170000;
 	static constexpr float CYCLES_PER_SECOND = 170000000.0f;
 	float target = 0.0f;
-
-	/*
-	* Serial Plotter output without freezing the control loop.
-	*
-	* Blocking print (HAL_UART_Transmit): CPU waits for every char -> 32 chars = 2.8 ms frozen.
-	* Background print (HAL_UART_Transmit_IT): CPU hands over char 1 and returns at once.
-	*   UART sends it (87 us) -> interrupt -> HAL's handler hands over the next char (~1 us)
-	*   -> ... until the line is done -> gState goes back to READY.
-	*   Loop loses ~32 us total, spread out, instead of 2.8 ms in one go.
-	*
-	* Rules:
-	* 1. plotMsg is used ONLY by this print. HAL reads from it in the background while sending,
-	*    so writing a new line into it early would mix old and new characters.
-	* 2. Only start a print when gState == READY (previous line finished).
-	* 3. Every 20 ms: 2.8 ms to send << 20 ms, so the UART is always free by the next one.
-	*/
-	char plotMsg[64];                                  // only used by the background print
-	static constexpr uint32_t PRINT_INTERVAL_MS = 20;  // 50 lines per second
-	uint32_t lastPrintMs = HAL_GetTick();
 
 	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 	uint32_t lastBlinkMs = HAL_GetTick();
@@ -1195,7 +1040,6 @@ void app_main() {
 			}
 		}
 
-
 		newTime = DWT->CYCCNT;
 		uint32_t elapsed = newTime-oldTime;
 		if (elapsed > CYCLES_PER_MS) {
@@ -1266,20 +1110,5 @@ void app_main() {
 			sendMotorHeartBeat(heartbeatCounter, state, myEncoder.getVelocity(), target, dbgIq);
 			heartbeatCounter++;
 		}
-
-		// Every 20 ms, if the previous line has finished: write a new line into plotMsg,
-		// start sending it in the background, and carry on with the loop straight away.
-		// With USE_VELOCITY_LOOP = false, vq is the PI's output, not the applied VQ -> ignore it.
-		if (HAL_GetTick() - lastPrintMs >= PRINT_INTERVAL_MS) {
-			if (huart1.gState == HAL_UART_STATE_READY) {
-				lastPrintMs = HAL_GetTick();
-				int len = snprintf(plotMsg, sizeof(plotMsg), "target:%d vel:%d vq:%d\r\n",
-						static_cast<int>(target * 1000.0f),
-						static_cast<int>(myEncoder.getVelocity() * 1000.0f),
-						static_cast<int>(vq * 1000.0f));
-				HAL_UART_Transmit_IT(&huart1, reinterpret_cast<uint8_t*>(plotMsg), len);
-			}
-		}
 	}
 }
-

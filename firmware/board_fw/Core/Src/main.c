@@ -23,7 +23,6 @@
 #include "iwdg.h"
 #include "spi.h"
 #include "tim.h"
-#include "usart.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -101,7 +100,6 @@ int main(void)
   MX_SPI2_Init();
   MX_SPI3_Init();
   MX_TIM1_Init();
-  MX_USART1_UART_Init();
   MX_IWDG_Init();
   /* USER CODE BEGIN 2 */
   app_main();

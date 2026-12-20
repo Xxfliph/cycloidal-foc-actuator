@@ -10,6 +10,7 @@
 #include "iwdg.h"
 #include "adc.h"
 #include "fdcan.h"
+#include "app_config.h"
 
 /*
  * Two flags shared between the nFAULT interrupt and the main code.
@@ -34,23 +35,6 @@ volatile float dbgCalOffset = 0.0f;   // electrical offset found by calibrate()
 volatile float dbgAngle = 0.0f;       // mechanical angle (rad)
 volatile float dbgVel = 0.0f;         // velocity (rad/s)
 
-static constexpr uint32_t CAN_ID_HEARTBEAT = 0x701;
-static constexpr uint32_t CAN_ID_CMD = 0x201;   // NEW: laptop -> board test frame
-static constexpr uint8_t MODE_STOP = 0;
-static constexpr uint8_t MODE_RUN = 1;
-static constexpr float CMD_VEL_SCALE = 0.01f;   // rad/s per count in the 0x201 frame
-static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command
-static constexpr uint8_t STATE_STOPPED = 0;   // stop command received
-static constexpr uint8_t STATE_RUNNING = 1;
-static constexpr uint8_t STATE_TIMEOUT = 2;   // no valid command for 250 ms
-
-static constexpr uint8_t MODE_POSITION = 2;
-static constexpr float CMD_ANGLE_SCALE = 0.01f;
-static constexpr float MAX_TARGET_ANGLE = 180.0f;
-static constexpr float DEG_TO_RAD = 0.017453293f;
-static constexpr float GEAR_RATIO = 10.0f;
-static constexpr float OUTPUT_DIR = -1.0f;
-static constexpr float POS_KP = 10.0f;
 
 /*
  * Runs automatically when PB11 (DRV_FAULT = DRV8316 nFAULT) goes from high to low.
@@ -169,7 +153,7 @@ volatile float dbgOutAngle = 0.0f; // output angle (deg) from the zero
 volatile int dbgStopCode = 0; // which stop the board ended in (0 = still running), see stopForever()
 volatile uint32_t dbgResetFlags = 0;// RCC->CSR copied at boot: why the chip last reset
 
-static constexpr int CAPTURE_LEN = 200;
+
 volatile float capture[CAPTURE_LEN][6]; //column 1 = Ia, column 2 = Ib, column 3 = Ic, column 4 = mechanical angle, column 5 = id, column 6 = iq
 volatile int captureIndex = 0;
 volatile bool captureDone = false;
@@ -182,34 +166,21 @@ volatile bool focRunning = false;
 volatile float vqCommand = 0.0f;
 volatile bool encoderFailed = false;
 uint8_t failedReads = 0;
-static constexpr uint32_t CAPTURE_START_CALLS = 59000;
-static constexpr uint8_t MAX_FAILED_READS = 20;
+
 volatile uint32_t isrCount = 0; //counts interrupt calls, for the every-20th capture
 volatile uint32_t dbgIsrMaxCycles = 0;
 volatile uint32_t dbgIsrCycles = 0;
 volatile uint32_t dbgEncCycles = 0;   // encoder read
 volatile uint32_t dbgCurCycles = 0;   // thetaE + currents + Clarke/Park
 volatile uint32_t dbgDutyCycles = 0;  // computeDuties + setDuty
-static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.17 A)
 volatile bool overCurrent = false;
 volatile float dbgTripCurrent = 0.0f;  // the phase current that tripped it
 
-static constexpr bool L_TEST = false;
-static constexpr bool SCOPE_TEST = false;
-static constexpr float L_TEST_VD = 1.0f;
-static constexpr uint32_t L_TEST_START_CALLS = 40000;
-static constexpr uint32_t L_TEST_STEP_CALLS = 20;
 volatile float lockedThetaE = 0.0f;
 
-static constexpr bool USE_CURRENT_LOOP = true;
-static constexpr float CURRENT_KP = 0.45f;
-static constexpr float CURRENT_KI = 5300.0f;
-static constexpr float CURRENT_DT = 0.00005f;
-static constexpr float CURRENT_LIMIT_V = 3.0f;
 volatile float iqTarget = 0.0f;
 volatile float dbgVd = 0.0f;
 volatile float dbgVq = 0.0f;
-static constexpr float VQ_AVG_ALPHA = 0.0001f;
 volatile float dbgVqAvg = 0.0f;
 volatile float dbgIqAvg = 0.0f;
 
@@ -336,10 +307,6 @@ void stopOnFault(Drv8316& drv, MotorDriver& motor) {
  * Run HAL_ADCEx_Calibration_Start() once at boot first.
  */
 HAL_StatusTypeDef readVbus(float& vbus) {
-	static constexpr float ADC_MAX_COUNTS = 4095.0f;  // 12-bit
-	static constexpr float VDDA_VOLTS = 3.24f;        // ADC reference = 3V3 rail, measured on board A
-	static constexpr float VM_DIVIDER = 11.0f;        // R2 100k / R3 10k
-
 	if (HAL_ADC_Start(&hadc1) != HAL_OK) {
 		return HAL_ERROR;
 	}
@@ -449,9 +416,6 @@ HAL_StatusTypeDef measureCurrentOffsets(float offsets[3]) {
  * It returns HAL_BUSY if there isn't a new complete set yet (not an error)
  */
 HAL_StatusTypeDef readPhaseCurrents(const float offsets[3], float currents[3], float& commonMode) {
-	static constexpr float ADC_MAX_COUNTS = 4095.0f;
-	static constexpr float VDDA_VOLTS = 3.24f;
-	static constexpr float CSA_GAIN = 0.6f;
 
 	if (__HAL_ADC_GET_FLAG(&hadc1, ADC_FLAG_JEOS) == 0) {
 		return HAL_BUSY;
@@ -817,9 +781,7 @@ void app_main() {
 	dbgResetFlags = RCC->CSR;          // why the chip last reset
 	RCC->CSR |= RCC_CSR_RMVF;          // clear the flags so the next reset is recorded fresh
 
-	static constexpr bool RUN_MOTOR = true;
-	static constexpr float VBUS_MIN = 8.0f;
-	static constexpr float VBUS_MAX = 20.0f;
+
 
 	// ADC self-calibration: measures the ADC's own small zero error (a few counts) and
 	// corrects every later reading. Must run once, before the ADC is first started.
@@ -853,9 +815,6 @@ void app_main() {
 
 	PIController myPIController(0.3f, 3.0f, 2.0f);   // (kp, ki, outLimit) = your tuned dev-rig gains
 	
-	float VEL_KP = 0.03f;
-	float VEL_KI = 0.6f;
-	float VEL_IQ_LIMIT = 0.6f;
 	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //spped loop that uses current loop
 	
 	if(bootDriver(myDrv8316, myMotorDriver) != HAL_OK) {
@@ -947,14 +906,6 @@ void app_main() {
 	myPIController.reset();
 	myVelocityIqPI.reset();
 
-	static constexpr bool USE_VELOCITY_LOOP = true;
-	static constexpr float VQ = 1.0f;	
-	static constexpr float IQ_TEST = 0.05f;
-	static constexpr float STEP_VEL = 10.0f;
-	static constexpr uint32_t STEP_DELAY_MS = 3000;
-	static constexpr bool USE_CAN_TARGET = true; // false = old hard-coded step (for captures)
-	static constexpr uint32_t CMD_TIMEOUT_MS = 250;
-	static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
 	
 	float vq = 0.0f;
 
@@ -966,7 +917,6 @@ void app_main() {
 	static constexpr float CYCLES_PER_SECOND = 170000000.0f;
 	float target = 0.0f;
 
-	static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 	uint32_t lastBlinkMs = HAL_GetTick();
 
 	uint8_t cmdMode = MODE_STOP;

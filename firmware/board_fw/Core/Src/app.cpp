@@ -125,7 +125,7 @@ HAL_StatusTypeDef bootDriver(Drv8316& drv, MotorDriver& motor) {
  * Finds the encoder reading that lines up with electrical angle 0, so the FOC math
  * knows where the motor's magnetic field really is.
  * Called once in app_main, after the nFAULT alarm is armed (first time current flows).
- * Returns HAL_OK, or HAL_ERROR after printing which step failed. No shutdown inside:
+ * Returns HAL_OK, or HAL_ERROR with dbgStage = -1 or -2 saying which step failed. No shutdown inside:
  * app_main turns the driver off (same pattern as bootDriver).
  *
  * Steps:
@@ -242,8 +242,7 @@ HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc
 	 * Step 4: offset_ is still 0 here, so electricalAngle() gives mech * 11 * direction, wrapped to 0..2pi.
 	 * That value IS the offset: after setCalibration, this same rotor position gives thetaE = 0.
 	 * Example: mech 1.0 rad -> 11.0 - 6.2832 = 4.7168 -> later 11.0 - 4.7168 = 6.2832 -> wraps to 0.
-	 * direction = 1 is a guess for the board (dev rig measured +1).
-	 * If the first spin jerks or runs away -> try -1.
+	 * direction = 1, confirmed on the board (positive VQ -> positive Iq, spins forward).
 	 */
 	float offset = foc.electricalAngle(enc.getAngle());
 	foc.setCalibration(offset, 1);
@@ -635,7 +634,7 @@ HAL_StatusTypeDef sendHeartBeat(uint8_t counter, float vbus, Encoder& enc, uint8
 }
 
 /*
-*  Recieved frames wait in RX FIFO 0, a queue in FDCAN1 with 3 slots. Nothing leaves the
+*  Received frames wait in RX FIFO 0, a queue in FDCAN1 with 3 slots. Nothing leaves the
 * queue until the code takes it out. If you don't take them out, it fills up and new frames
 * are dropped.
 */
@@ -733,7 +732,7 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 }
 
 /*
-* In motor mode the board secnds 0x701 every 100ms so the laptopt can see its state
+* In motor mode the board sends 0x701 every 100ms so the laptop can see its state
 * (speed, speed it's aiming for, and the current)
 */
 HAL_StatusTypeDef sendMotorHeartBeat(uint8_t counter, uint8_t state, float velocity, float targetVel, float iq) {
@@ -813,9 +812,9 @@ void app_main() {
 
 	FocController myFocController(vbus, 3.0f, 11);
 
-	PIController myPIController(0.3f, 3.0f, 2.0f);   // (kp, ki, outLimit) = your tuned dev-rig gains
+	PIController myPIController(0.3f, 3.0f, 2.0f);   // voltage-mode velocity PI, only used when USE_CURRENT_LOOP is false
 	
-	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //spped loop that uses current loop
+	PIController myVelocityIqPI(VEL_KP, VEL_KI, VEL_IQ_LIMIT); //speed loop that uses current loop
 	
 	if(bootDriver(myDrv8316, myMotorDriver) != HAL_OK) {
 		myMotorDriver.disable();

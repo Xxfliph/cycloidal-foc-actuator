@@ -12,7 +12,7 @@
 
 //CAN protocol
 static constexpr uint32_t CAN_ID_HEARTBEAT = 0x701;
-static constexpr uint32_t CAN_ID_CMD = 0x201;   // NEW: laptop -> board test frame
+static constexpr uint32_t CAN_ID_CMD = 0x201;   // laptop -> board command (mode, velocity or angle, max speed)
 static constexpr uint8_t MODE_STOP = 0;
 static constexpr uint8_t MODE_RUN = 1;
 static constexpr float CMD_VEL_SCALE = 0.01f;   // rad/s per count in the 0x201 frame
@@ -46,7 +46,7 @@ static constexpr float VEL_IQ_LIMIT = 0.6f;
 //Limits
 static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command
 static constexpr float MAX_TARGET_ANGLE = 180.0f;
-static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.17 A)
+static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.7 A)
 static constexpr float CURRENT_LIMIT_V = 3.0f;
 static constexpr float VBUS_MIN = 8.0f;
 static constexpr float VBUS_MAX = 20.0f;

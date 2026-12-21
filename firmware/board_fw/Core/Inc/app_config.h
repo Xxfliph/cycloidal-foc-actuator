@@ -27,6 +27,7 @@ static constexpr float CMD_ANGLE_SCALE = 0.01f;
 static constexpr float DEG_TO_RAD = 0.017453293f;
 static constexpr float GEAR_RATIO = 10.0f;
 static constexpr float OUTPUT_DIR = -1.0f;
+static constexpr float PI_F = 3.14159265f;
 
 //Hardware facts
 static constexpr float ADC_MAX_COUNTS = 4095.0f;  // 12-bit
@@ -51,8 +52,12 @@ static constexpr float CURRENT_LIMIT_V = 3.0f;
 static constexpr float VBUS_MIN = 8.0f;
 static constexpr float VBUS_MAX = 20.0f;
 static constexpr uint8_t MAX_FAILED_READS = 20;
+static constexpr float CAL_OFFSET_EXPECTED = 3.49f; // electrical rad, board A, Dec 21
+static constexpr float CAL_OFFSET_TOL = 0.5f;
+static constexpr float RUNAWAY_MARGIN = 10.0f;// rad/s
+static constexpr uint32_t RUNAWAY_MS = 100;
 
-//Timing
+//Timing    
 static constexpr uint32_t CMD_TIMEOUT_MS = 250;
 static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
 static constexpr uint32_t BLINK_INTERVAL_MS = 500;

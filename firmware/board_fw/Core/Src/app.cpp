@@ -13,6 +13,7 @@
 #include "app_config.h"
 #include "can_protocol.h"
 #include "debug.h"
+#include <cmath>
 
 /*
  * Two flags shared between the nFAULT interrupt and the main code.
@@ -223,7 +224,8 @@ HAL_StatusTypeDef calibrate(FocController& foc, MotorDriver& motor, Encoder& enc
  * Every "stop forever" ends here. The caller already turned the driver off.
  * No UART anymore, so D4 blinks the stop code: N short blinks, 1 s pause, repeat.
  * 1 adc cal, 2 vbus read, 3 boot, 4 current offsets, 5 vbus out of range,
- * 6 calibration, 7 encoder in the loop, 8 nFAULT, 9 over-current
+ * 6 calibration, 7 encoder in the loop, 8 nFAULT, 9 over-current, 10 calibration offset
+ * 11 runaway
  * HAL_Delay is fine here (no duties to freeze), longest gap between refreshes is 1 s.
  */
 void stopForever(int code) {
@@ -668,6 +670,20 @@ void app_main() {
 		myMotorDriver.disable();
 		stopForever(6);
 	}
+
+	float calError = dbgCalOffset - CAL_OFFSET_EXPECTED;
+	while (calError > PI_F) {
+		calError -= 2.0f * PI_F;
+	}
+	while (calError < -PI_F) {
+		calError += 2.0f * PI_F;
+	}
+
+	if (calError > CAL_OFFSET_TOL || calError < -CAL_OFFSET_TOL) {
+		myMotorDriver.disable();
+		stopForever(10);
+	}
+
 	dbgStage = 2;
 	//variable declarations for FOC control
 	myPIController.reset();
@@ -683,6 +699,7 @@ void app_main() {
 	static constexpr uint32_t CYCLES_PER_MS = 170000;
 	static constexpr float CYCLES_PER_SECOND = 170000000.0f;
 	float target = 0.0f;
+	uint32_t lastSpeedOkMs = HAL_GetTick();
 
 	uint32_t lastBlinkMs = HAL_GetTick();
 
@@ -797,10 +814,24 @@ void app_main() {
 			if (USE_CAN_TARGET && state != STATE_RUNNING) {
 				iqTarget = 0.0f;
 				vqCommand = 0.0f;
+				lastSpeedOkMs = HAL_GetTick();
 			}
 			else {
 				float dt = elapsed/CYCLES_PER_SECOND;
 				float error = target - myEncoder.getVelocity();
+
+				float speed = myEncoder.getVelocity();
+				if (USE_VELOCITY_LOOP && fabsf(speed) > fabsf(target) + RUNAWAY_MARGIN) {
+					if (HAL_GetTick() - lastSpeedOkMs >= RUNAWAY_MS) {
+						focRunning = false;
+						myMotorDriver.disable();
+						stopForever(11);
+					}
+				}
+				else {
+					lastSpeedOkMs = HAL_GetTick();
+				}
+
 				vq = myPIController.update(error, dt);
 				if (USE_CURRENT_LOOP) {
 					if(USE_VELOCITY_LOOP) {

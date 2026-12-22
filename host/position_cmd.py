@@ -9,7 +9,7 @@ HB_ID = 0x701
 VEL_SCALE = 0.01
 ANGLE_SCALE = 0.01
 SEND_PERIOD = 0.05
-MAX_SPEED = 5.0  # motor rad/s
+MAX_SPEED = 15.0  # motor rad/s
 
 def make_position_command(angle, speed):
     return struct.pack("<Bhh3x", 2, round(angle / ANGLE_SCALE), round(speed / VEL_SCALE))

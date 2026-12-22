@@ -95,7 +95,7 @@ HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
 	return HAL_OK;
 }
 
-HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& targetIq, float& maxSpeed, uint32_t& lastCmdMs) {
+HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& targetIq, float& maxSpeed, float& stiffness, float& damping, uint32_t& lastCmdMs) {
 	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
 		FDCAN_RxHeaderTypeDef rxHeader;	
 		uint8_t rxData[8];
@@ -113,7 +113,7 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 			continue;
 		}
 
-		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN && rxData[0] != MODE_POSITION && rxData[0] != MODE_TORQUE) {
+		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN && rxData[0] != MODE_POSITION && rxData[0] != MODE_TORQUE && rxData[0] != MODE_IMPEDANCE) {
 			continue;
 		}
 
@@ -171,6 +171,40 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 
 
         }
+		else if (rxData[0] == MODE_IMPEDANCE) {
+			float angle = raw * CMD_ANGLE_SCALE;
+			if (angle > MAX_TARGET_ANGLE) {
+				angle = MAX_TARGET_ANGLE;
+			}
+			else if (angle < -MAX_TARGET_ANGLE) {
+				angle  = - MAX_TARGET_ANGLE;
+			}
+
+			joined = static_cast<uint16_t>(rxData[4] << 8) | static_cast<uint16_t>(rxData[3] << 0);
+
+            int16_t rawK = static_cast<int16_t>(joined);
+            float k = rawK * CMD_K_SCALE;
+
+			joined = static_cast<uint16_t>(rxData[6] << 8 | static_cast<uint16_t>(rxData[5]));
+
+			int16_t rawD = static_cast<int16_t>(joined);
+			float d = rawD * CMD_D_SCALE;
+
+			if (k < 0 || d < 0) {
+				continue;
+			}
+			if(k > MAX_STIFFNESS) {
+				k = MAX_STIFFNESS;
+			}
+			if(d > MAX_DAMPING) {
+				d = MAX_DAMPING;
+			}
+
+			targetAngle = angle;
+			stiffness = k;
+			damping = d;
+			maxSpeed = MAX_TARGET_VEL;
+		}
 		else {
 			float vel = raw * CMD_VEL_SCALE;
 			//clamp the velocity

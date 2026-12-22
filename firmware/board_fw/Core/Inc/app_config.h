@@ -21,8 +21,11 @@ static constexpr uint8_t STATE_RUNNING = 1;
 static constexpr uint8_t STATE_TIMEOUT = 2;   // no valid command for 250 ms
 static constexpr uint8_t MODE_POSITION = 2;
 static constexpr uint8_t MODE_TORQUE = 3;
+static constexpr uint8_t MODE_IMPEDANCE = 4;
 static constexpr float CMD_IQ_SCALE = 0.001f;
 static constexpr float CMD_ANGLE_SCALE = 0.01f;
+static constexpr float CMD_K_SCALE = 0.001;
+static constexpr float CMD_D_SCALE = 0.0001;
 
 
 //Units and mechanics
@@ -36,6 +39,7 @@ static constexpr float ADC_MAX_COUNTS = 4095.0f;  // 12-bit
 static constexpr float VDDA_VOLTS = 3.24f;        // ADC reference = 3V3 rail, measured on board A
 static constexpr float VM_DIVIDER = 11.0f;        // R2 100k / R3 10k
 static constexpr float CSA_GAIN = 0.6f;
+static constexpr float KT_OUT = 0.49f; //N·m per A at the output, measured
 
 //Gains
 static constexpr float POS_KP = 10.0f;
@@ -50,6 +54,8 @@ static constexpr float VEL_IQ_LIMIT = 0.6f;
 static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command
 static constexpr float MAX_TARGET_ANGLE = 180.0f;
 static constexpr float MAX_TARGET_IQ = 0.6f;
+static constexpr float MAX_STIFFNESS = 5.0;
+static constexpr float MAX_DAMPING = 0.15;
 static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.7 A)
 static constexpr float CURRENT_LIMIT_V = 3.0f;
 static constexpr float VBUS_MIN = 8.0f;

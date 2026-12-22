@@ -708,6 +708,8 @@ void app_main() {
 	float cmdAngle = 0.0f;
 	float cmdMaxSpeed = 0.0f;
 	float cmdIq = 0.0f;
+	float cmdK = 0.0f;
+	float cmdD = 0.0f;
 	uint32_t lastCmdMs = HAL_GetTick();
 	uint8_t state = STATE_STOPPED;
 	uint8_t prevState = STATE_STOPPED;
@@ -746,12 +748,12 @@ void app_main() {
 
 		HAL_IWDG_Refresh(&hiwdg);
 
-		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, cmdAngle, cmdIq, cmdMaxSpeed, lastCmdMs);
+		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, cmdAngle, cmdIq, cmdMaxSpeed, cmdK, cmdD, lastCmdMs);
 
 		if (HAL_GetTick() - lastCmdMs > CMD_TIMEOUT_MS) {
 			state = STATE_TIMEOUT;
 		}
-		else if (cmdMode == MODE_RUN || cmdMode == MODE_POSITION || cmdMode == MODE_TORQUE) {
+		else if (cmdMode == MODE_RUN || cmdMode == MODE_POSITION || cmdMode == MODE_TORQUE || cmdMode == MODE_IMPEDANCE) {
 			state = STATE_RUNNING;
 		}
 		else {
@@ -795,7 +797,7 @@ void app_main() {
 							target = -cmdMaxSpeed;
 						}
 					}
-					else if (cmdMode == MODE_TORQUE) {
+					else if (cmdMode == MODE_TORQUE || cmdMode == MODE_IMPEDANCE) {
 						target = cmdMaxSpeed;
 					}
 					else {
@@ -838,11 +840,18 @@ void app_main() {
 
 				vq = myPIController.update(error, dt);
 				if (USE_CURRENT_LOOP) {
-					if (cmdMode == MODE_TORQUE) {
+					if (cmdMode == MODE_TORQUE || cmdMode == MODE_IMPEDANCE) {
 						float iqMax = VEL_KP*(cmdMaxSpeed - speed);
 						float iqMin = VEL_KP*(-cmdMaxSpeed - speed);
 
 						float iq = cmdIq;
+						if (cmdMode == MODE_IMPEDANCE) {
+							float outAngle = OUTPUT_DIR*motorAngle/GEAR_RATIO; //rad
+							float outSpeed = OUTPUT_DIR*speed/GEAR_RATIO; //rad/s
+							float angleError = cmdAngle*DEG_TO_RAD - outAngle;
+							float torque = cmdK * angleError - cmdD*outSpeed;
+							iq = OUTPUT_DIR*torque/KT_OUT;
+						}
 
 						if (iq > iqMax) {
 							iq = iqMax;

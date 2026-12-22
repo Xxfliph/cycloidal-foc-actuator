@@ -20,6 +20,8 @@ static constexpr uint8_t STATE_STOPPED = 0;   // stop command received
 static constexpr uint8_t STATE_RUNNING = 1;
 static constexpr uint8_t STATE_TIMEOUT = 2;   // no valid command for 250 ms
 static constexpr uint8_t MODE_POSITION = 2;
+static constexpr uint8_t MODE_TORQUE = 3;
+static constexpr float CMD_IQ_SCALE = 0.001f;
 static constexpr float CMD_ANGLE_SCALE = 0.01f;
 
 
@@ -47,6 +49,7 @@ static constexpr float VEL_IQ_LIMIT = 0.6f;
 //Limits
 static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command
 static constexpr float MAX_TARGET_ANGLE = 180.0f;
+static constexpr float MAX_TARGET_IQ = 0.6f;
 static constexpr float MAX_PHASE_CURRENT = 1.5f;  // A, software over-current trip (sense range is +-2.7 A)
 static constexpr float CURRENT_LIMIT_V = 3.0f;
 static constexpr float VBUS_MIN = 8.0f;

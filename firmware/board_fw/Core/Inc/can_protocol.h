@@ -17,7 +17,7 @@ HAL_StatusTypeDef sendHeartBeat(uint8_t counter, float vbus, Encoder& enc, uint8
 
 HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd);
 
-HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& maxSpeed, uint32_t& lastCmdMs);
+HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& targetIq, float& maxSpeed, uint32_t& lastCmdMs);
 
 HAL_StatusTypeDef sendMotorHeartBeat(uint8_t counter, uint8_t state, float velocity, float targetVel, float iq);
 

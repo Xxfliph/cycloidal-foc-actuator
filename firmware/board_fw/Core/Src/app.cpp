@@ -707,6 +707,7 @@ void app_main() {
 	float cmdVel = 0.0f;
 	float cmdAngle = 0.0f;
 	float cmdMaxSpeed = 0.0f;
+	float cmdIq = 0.0f;
 	uint32_t lastCmdMs = HAL_GetTick();
 	uint8_t state = STATE_STOPPED;
 	uint8_t prevState = STATE_STOPPED;
@@ -745,12 +746,12 @@ void app_main() {
 
 		HAL_IWDG_Refresh(&hiwdg);
 
-		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, cmdAngle, cmdMaxSpeed, lastCmdMs);
+		dbgCanRxStatus = readCanCommand(cmdMode, cmdVel, cmdAngle, cmdIq, cmdMaxSpeed, lastCmdMs);
 
 		if (HAL_GetTick() - lastCmdMs > CMD_TIMEOUT_MS) {
 			state = STATE_TIMEOUT;
 		}
-		else if (cmdMode == MODE_RUN || cmdMode == MODE_POSITION) {
+		else if (cmdMode == MODE_RUN || cmdMode == MODE_POSITION || cmdMode == MODE_TORQUE) {
 			state = STATE_RUNNING;
 		}
 		else {
@@ -794,6 +795,9 @@ void app_main() {
 							target = -cmdMaxSpeed;
 						}
 					}
+					else if (cmdMode == MODE_TORQUE) {
+						target = cmdMaxSpeed;
+					}
 					else {
 						target = cmdVel;
 					}
@@ -834,7 +838,30 @@ void app_main() {
 
 				vq = myPIController.update(error, dt);
 				if (USE_CURRENT_LOOP) {
-					if(USE_VELOCITY_LOOP) {
+					if (cmdMode == MODE_TORQUE) {
+						float iqMax = VEL_KP*(cmdMaxSpeed - speed);
+						float iqMin = VEL_KP*(-cmdMaxSpeed - speed);
+
+						float iq = cmdIq;
+
+						if (iq > iqMax) {
+							iq = iqMax;
+						}
+						else if (iq < iqMin) {
+							iq = iqMin;
+						}
+						if (iq > MAX_TARGET_IQ) {
+							iq = MAX_TARGET_IQ;
+						}
+						else if (iq < -MAX_TARGET_IQ) {
+							iq = -MAX_TARGET_IQ;
+						}
+
+						iqTarget = iq;
+
+						myVelocityIqPI.reset();
+					}
+					else if(USE_VELOCITY_LOOP) {
 						iqTarget = myVelocityIqPI.update(error, dt);
 					}
 					else {

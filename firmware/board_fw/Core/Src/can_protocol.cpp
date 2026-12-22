@@ -95,7 +95,7 @@ HAL_StatusTypeDef pollCanRx(uint8_t& lastCmd) {
 	return HAL_OK;
 }
 
-HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& maxSpeed, uint32_t& lastCmdMs) {
+HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetAngle, float& targetIq, float& maxSpeed, uint32_t& lastCmdMs) {
 	while (HAL_FDCAN_GetRxFifoFillLevel(&hfdcan1, FDCAN_RX_FIFO0) > 0) {
 		FDCAN_RxHeaderTypeDef rxHeader;	
 		uint8_t rxData[8];
@@ -113,7 +113,7 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 			continue;
 		}
 
-		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN && rxData[0] != MODE_POSITION) {
+		if(rxData[0] != MODE_STOP && rxData[0] != MODE_RUN && rxData[0] != MODE_POSITION && rxData[0] != MODE_TORQUE) {
 			continue;
 		}
 
@@ -146,6 +146,31 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 
 			maxSpeed = speed;
 		}
+        else if (rxData[0] == MODE_TORQUE) {
+            float iq = raw*CMD_IQ_SCALE;
+            if (iq > MAX_TARGET_IQ) {
+                iq = MAX_TARGET_IQ;
+            }
+            else if (iq < -MAX_TARGET_IQ) {
+                iq = -MAX_TARGET_IQ;
+            }
+            joined = static_cast<uint16_t>(rxData[4] << 8) | static_cast<uint16_t>(rxData[3] << 0);
+
+            int16_t rawSpeed = static_cast<int16_t>(joined);
+            float speed = rawSpeed * CMD_VEL_SCALE;
+			if (speed > MAX_TARGET_VEL) {
+				speed = MAX_TARGET_VEL;
+			}
+
+			if (speed <= 0.0f) {
+				continue;
+			}
+
+            targetIq = iq;
+            maxSpeed = speed;
+
+
+        }
 		else {
 			float vel = raw * CMD_VEL_SCALE;
 			//clamp the velocity

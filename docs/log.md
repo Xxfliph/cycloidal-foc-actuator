@@ -1761,3 +1761,147 @@ One entry per work session. Write what you did, what broke, and what you decided
 - Check why bearings A/B rub when cam_2 is tightened.
 - Then a step capture with the gearbox, a target ramp for smooth CAN speed changes, the demo video,
   a light tidy and the README.
+
+  ## Dec 5–20: re-measuring, backdrive and backlash, demo video, firmware clean-up
+
+### Re-checking old numbers (Dec 5)
+- **ISR time with the current PIs in:** `dbgIsrMaxCycles` 5821 = **34 µs** of 50 µs (typical 5727–5744).
+  README/docs updated from 33 µs.
+- **Velocity step re-analysed** (`step_gearbox_dec2.bin`, 2 ms central difference): ~4 ms to 9 rad/s,
+  **13 % first overshoot**, then **9.7 ± 0.8 rad/s** (8.1–11.5). The earlier "11 %, settled in ~10 ms" was wrong:
+  the ripple never settles inside ±10 %. FFT peaks ~31 Hz and 62–70 Hz (motor 22-pole rate ≈ 34 Hz, loop ring
+  seen earlier ~70 Hz). Cause still open.
+- **Torque vs current re-fit:** τ = 0.49 (Iq − 0.11 A) N·m, all 5 points within 3 %.
+- **Gearbox drag re-parsed from the logs:** 164 → 56 mA no-load (−66 %).
+- Repo: raw logs copied into `docs/data/` (host/*.txt stays gitignored), plots in `docs/img/`, MIT licence,
+  `host/README.md` rewritten for the ESP32 + SN65HVD230 bridge, slow Vq/Iq averages committed.
+
+### Backdrive (Dec 7)
+- Motor unpowered, weights hung at the 80 mm hole (string + hanger included) until the output turned.
+
+| Spot | Holds | Turns with a tap | Torque |
+|---|---|---|---|
+| Normal | 75 g | 75 g | ≈ 0.06 N·m (11 % of peak) |
+| Tight spot | 130 g | 115 g | ≈ 0.09 N·m (17 %) |
+
+- The tight spot comes **once per motor turn** (10 per output turn), same in both directions → something
+  turning with the motor (cams / bearings A–B), not the output side.
+- For scale: a machined 10:1 cycloidal QDD (UCLA) backdrives at ~2 % of peak. Mine is higher mostly because the
+  gimbal motor's peak torque is small, plus printed-gear friction and cogging.
+
+### Backlash, measured properly (Dec 7)
+- First try: −5 → 0 → −5, mark, then +5 → 0 → +5, mark. Both marks at each target came from the **same direction**,
+  so that measured repeatability, not backlash.
+- Proper method: **motor holding position, push the rod tip gently each way**, mark both ends, measure at 525 mm.
+
+| Spot | Gap | Backlash |
+|---|---|---|
+| Best | 1.5 mm | 0.16° |
+| Most positions | 2.8–3.5 mm | 0.31–0.38° |
+| Worst | 4.9 mm | 0.53° |
+
+- Commanding the same target from either side gave the same 4.9 mm at the worst spot → it's gearbox play,
+  not the P-only position loop stopping short.
+- Varies with output angle → likely runout in the output stage (pin circle / output pins not concentric).
+  The Dec 4 "0.17°" was the best spot. README now says 0.16–0.53°; still better than typical printed
+  cycloidals (~0.8–2.5°).
+- Repeatability unchanged (same-direction returns inside one 0.94 mm mark ≈ 0.1°); filmed overhead,
+  10 × (0 → −5 → 0).
+- **Mass:** 299 g with the arm off → ≈ 1.8 N·m/kg.
+- Side note: after the backdrive test the position script only printed `None` (no heartbeat). LED fine →
+  CAN link. Restarting the ESP32 bridge / reseating the J2 cable fixed it.
+
+### Position demo (Dec 14)
+- Actuator flat on the desk, camera directly overhead (angles stay true; arm height only shifts it along its
+  own line), pencil lines at 0°, ±45°, ±90°, `MAX_SPEED` 15 rad/s motor (~86°/s output).
+- The zero is taken **after** calibration, which can nudge the rotor up to ~½ electrical step (~1.6° output)
+  → power up first, command 0, then line the paper up under the arm.
+- GIFs made from the videos: position demo (top of README), lift (moved down to the lift test, stick-slip
+  explained), repeatability, plus rig / print-iteration / PCB photos.
+
+### Firmware clean-up (Dec 19–20)
+- Removed the dead UART code (tested, committed).
+- **`Inc/app_config.h`:** every tunable constant in one place (CAN IDs/modes/scales, gear ratio, gains incl.
+  the velocity PI as `static constexpr`, limits, timing, mode/test flags, capture). Duplicated
+  `ADC_MAX_COUNTS` / `VDDA_VOLTS` (defined in two functions) now defined once.
+- Stale comments fixed (old "test frame", sense range ±2.7 A not ±2.17, calibration prints that no longer
+  exist, encoder direction now confirmed, typos).
+- **`can_protocol.cpp/.h`:** the 5 CAN functions; `faultLatched` reached with `extern`.
+- **`debug.cpp/.h`:** all `dbg*`, capture and timing globals, defined once in the .cpp, `extern` in the header.
+  Still visible in Live Expressions.
+- `app.cpp`: 1114 → 831 lines. Each step: build → flash → spin test → commit.
+
+### Board headroom for a bigger motor (notes)
+- The fuse (F1, 1.5 A hold) limits **supply** current, i.e. power. Torque comes from **phase** current.
+  At low speed the supply current is only losses / V_bus (≈ 0.45 A at 5 A phase with a low-R motor).
+- Real torque limits: DRV8316 heat (estimate ~4–5 A continuous, 8 A peak per datasheet — to verify),
+  current-sense gain (±2.7 A now, lower gain stretches it), the 1.5 A software trip.
+- GM3506: Kt 0.067, R 2.8 Ω → Km = Kt/√R ≈ 0.04. A 100 KV 81xx drone motor: Kt ≈ 0.095, R ≈ 0.16 Ω →
+  Km ≈ 0.24 (~6× torque per heat). Big gimbal motors (5208, 15 Ω) are voltage-limited to ~1 A at 15 V.
+
+### Teleoperation plan
+- Board-to-board leader-follower: each board broadcasts its angle, torque = K(θ_other − θ_self) − B·ω.
+  Same firmware on both; blocking one is felt through the other.
+- J3 (second GH footprint) isn't populated → hand-solder an SM04B-GHS-TB, then laptop → A J2, A J3 → B J2.
+  Termination at the ends only: bridge module + JP1 on board B.
+- Board B still needs C2 and a current-limited bring-up.
+
+### Lessons
+- A measurement method decides what you actually measured: same-direction approaches give repeatability,
+  backlash needs the input locked and the output pushed both ways.
+- Measure backlash at several output angles; a printed gearbox isn't uniform.
+- Supply current ≠ phase current. Check which one a part actually carries before calling it the limit.
+- `#include` pastes text. `constexpr` constants can live in a header (no memory, the value is substituted);
+  variables need one definition in a .cpp and `extern` declarations everywhere else.
+- When cutting many line ranges out of a file, delete bottom-up so the line numbers stay valid.
+
+### Next
+- Calibration guard: reject an offset > 0.5 rad from the measured known-good value (stop code 10), then a
+  runaway check while running.
+- Torque mode over CAN → impedance (spring/damper) → leader-follower teleop with board B.
+- Push the clean-up commits.
+
+## Dec 21–22: safety guards, torque mode, impedance mode
+
+### Firmware
+**Clean-up.** Moved the tunable constants to `app_config.h`, the CAN functions to `can_protocol.cpp/.h` and the debug globals to `debug.cpp/.h`. Removed the dead UART code.
+
+**Calibration offset check at boot (stop code 10).** If the rotor is blocked during the 1 s calibration hold, the offset is wrong and the motor can run away. Now the offset is compared with the known-good value, and the board refuses to run if it's more than 0.5 rad off.
+- 5 resets, nudging the arm in between: 3.44–3.54 rad, average 3.49.
+- Tested with a wrong expected value (stops) and with the expected value + 2π (runs, so the angle wrap works).
+
+**Runaway check while running (stop code 11).** If the speed is more than 10 rad/s over the target for 100 ms, the driver turns off. Tested by adding π to the calibration offset on purpose, which reverses the torque. The driver cut out.
+
+**Torque mode (CAN mode 3).** The laptop commands a motor current instead of a speed. Each frame also has a speed limit, because with nothing to push against the motor would keep speeding up. The allowed current shrinks as the motor gets close to the limit.
+
+**Impedance mode (CAN mode 4).** The actuator acts like a spring and damper: torque = K × (target angle − angle) − D × speed. Push it away and it pushes back, let go and it returns. K, D and the target angle are set over CAN.
+
+| K (N·m/rad) | Stops at, + side | Stops at, − side |
+|---|---|---|
+| 0.5 | +1.65° | −2.17° |
+| 1 | +1.51° | −1.35° |
+| 2 | +0.20° | −0.64° |
+
+It doesn't return exactly to 0 because near the target the spring torque is smaller than the gearbox friction.
+
+**Angle telemetry (0x702).** The board now sends its output angle every 20 ms. The angle is an int32, because an int16 in 0.01° steps overflows after about one turn.
+
+**Tracking test.** Sent a moving target (±30°, 4 s period) from the laptop at K = 2, D = 0.07:
+- average error 2.2°, worst 3.8°
+- the output lags the target by 82 ms. Estimated split: 35 ms damping, 25 ms friction, 22 ms communication.
+- all angles are from the motor encoder ÷ 10, so gearbox backlash isn't included
+
+![Impedance tracking](img/impedance_tracking.png)
+
+### Mechanical
+In torque mode the output got stuck at a tight spot at 200 mA. Speed mode had been hiding it, because the speed loop just adds current until it gets through. After loosening the front housing, 80 mA keeps it turning in both directions. Drag at 10 rad/s is 69 ± 20 mA, compared with 57 ± 17 mA on the Dec 2–4 build. The backlash and torque numbers from that build need a recheck at this screw setting.
+
+### Lessons
+- Friction to start moving is higher than friction to keep moving. I used 80 mA to predict where the spring would stop, and it stopped much further out.
+- Change one thing at a time. I loosened the housing in the middle of the spring measurements, so I had to throw out the first set.
+- Copying a function means checking every variable in it. The angle function still had 16-bit types from the heartbeat, which built fine but would have sent wrong negative angles.
+
+### Next
+- README and demo video
+- Leader-follower with board B
+- Damp only the speed difference between leader and follower, to cut the lag

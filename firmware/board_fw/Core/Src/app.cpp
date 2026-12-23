@@ -715,6 +715,8 @@ void app_main() {
 	uint8_t prevState = STATE_STOPPED;
 	uint8_t heartbeatCounter = 0;
 	uint32_t lastHeartbeatMs = HAL_GetTick();
+	uint8_t angleCounter = 0;                 
+	uint32_t lastAngleMs = HAL_GetTick();      
 
 	idController.reset();
 	iqController.reset();
@@ -893,6 +895,12 @@ void app_main() {
 			lastHeartbeatMs = HAL_GetTick();
 			sendMotorHeartBeat(heartbeatCounter, state, myEncoder.getVelocity(), target, dbgIq);
 			heartbeatCounter++;
+		}
+
+		if (HAL_GetTick() - lastAngleMs >= ANGLE_INTERVAL_MS) {
+			lastAngleMs = HAL_GetTick();
+			sendAngle(angleCounter, cmdMode, dbgOutAngle, dbgIq);
+			angleCounter ++;
 		}
 	}
 }

@@ -21,4 +21,6 @@ HAL_StatusTypeDef readCanCommand(uint8_t& mode, float& targetVel, float& targetA
 
 HAL_StatusTypeDef sendMotorHeartBeat(uint8_t counter, uint8_t state, float velocity, float targetVel, float iq);
 
+HAL_StatusTypeDef sendAngle(uint8_t counter, uint8_t mode, float angleDeg, float iq);
+
 #endif /* INC_CAN_PROTOCOL_H_ */

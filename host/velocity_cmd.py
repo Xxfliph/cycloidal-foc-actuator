@@ -21,7 +21,7 @@ def decode_heartbeat(data):
 
 #motor sequence list
 SEQUENCE = [
-    (3, 1, 10.0),
+    (100, 1, 10.0),
     (3, 1, -5.0),
     (2, 0, 0.0),
 ]

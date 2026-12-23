@@ -13,6 +13,7 @@
 //CAN protocol
 static constexpr uint32_t CAN_ID_HEARTBEAT = 0x701;
 static constexpr uint32_t CAN_ID_CMD = 0x201;   // laptop -> board command (mode, velocity or angle, max speed)
+static constexpr uint32_t CAN_ID_ANGLE = 0x702;
 static constexpr uint8_t MODE_STOP = 0;
 static constexpr uint8_t MODE_RUN = 1;
 static constexpr float CMD_VEL_SCALE = 0.01f;   // rad/s per count in the 0x201 frame
@@ -69,6 +70,7 @@ static constexpr uint32_t RUNAWAY_MS = 100;
 //Timing    
 static constexpr uint32_t CMD_TIMEOUT_MS = 250;
 static constexpr uint32_t HEARTBEAT_INTERVAL_MS = 100;
+static constexpr uint32_t ANGLE_INTERVAL_MS = 20;
 static constexpr uint32_t BLINK_INTERVAL_MS = 500;
 
 //Mode and test flags

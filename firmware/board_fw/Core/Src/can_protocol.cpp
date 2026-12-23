@@ -266,3 +266,39 @@ HAL_StatusTypeDef sendMotorHeartBeat(uint8_t counter, uint8_t state, float veloc
 
 	return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &header, data);
 }
+
+HAL_StatusTypeDef sendAngle(uint8_t counter, uint8_t mode, float angleDeg, float iq) {
+	if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1) == 0) {
+		return HAL_BUSY;
+	}
+
+	FDCAN_TxHeaderTypeDef header;
+	header.Identifier = CAN_ID_ANGLE; // the frame's ID (0x702)
+	header.IdType = FDCAN_STANDARD_ID; //11-bit ID
+	header.DataLength = FDCAN_DLC_BYTES_8; //the 8 data bytes
+	header.ErrorStateIndicator = FDCAN_ESI_ACTIVE; //CAN-FD only; this is the normal value
+	header.BitRateSwitch = FDCAN_BRS_OFF; //CAN-FD only; off
+	header.FDFormat = FDCAN_CLASSIC_CAN; //classic frame
+	header.TxEventFifoControl = FDCAN_NO_TX_EVENTS; //doesn't log sent frames
+	header.TxFrameType = FDCAN_DATA_FRAME;
+	header.MessageMarker = 0;
+
+	uint8_t data[8] = {0,0,0,0,0,0,0,0};
+
+	int32_t angleCounts = static_cast<int32_t>(angleDeg / CMD_ANGLE_SCALE);
+	int16_t iqMa = static_cast<int16_t>(iq * 1000.0f);
+
+	uint32_t angleBits = static_cast<uint32_t>(angleCounts);
+	uint16_t iqBits = static_cast<uint16_t>(iqMa);
+
+	data[0] = counter; //blink counter
+	data[1] = mode; //mode
+	data[2] = ((angleBits >> 0) & 0b11111111); //angle byte 0 (lowest)
+	data[3] = ((angleBits >> 8) & 0b11111111); //angle byte 1
+	data[4] = ((angleBits >> 16) & 0b11111111); //angle byte 2
+	data[5] = ((angleBits >> 24) & 0b11111111); //angle byte 3 (highest)
+	data[6] = ((iqBits >> 0) & 0b11111111); //current low byte
+	data[7] = ((iqBits >> 8) & 0b11111111); //current high byte
+
+	return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &header, data);
+}

@@ -57,7 +57,7 @@ Control is a cascade: **position (output) → velocity (motor) → Id/Iq current
 
 ![Exploded view of the actuator](docs/img/exploded.png)
 
-- Two-disc cycloidal stage, 10:1: 11 ring pins on a Ø54 mm circle, 10-lobe discs, 1.5 mm eccentricity. The two cams sit 180° apart so the discs balance each other's radial load. 6 output pins drive the carrier on a 6806 bearing. All printed in PETG.
+- Two-disc cycloidal stage, 10:1: 11 ring pins on a Ø54 mm circle, 10-lobe discs, 1.5 mm eccentricity. The two cams sit 180° apart so the discs balance each other's radial load. 6 output pins drive the carrier on a 6806 bearing. The discs, cams, carrier and housing are printed in PETG.
 - Modelled in SolidWorks with linked global variables, so the ratio, eccentricity and pin sizes drive every part.
 - GM3506 gimbal motor: chosen for low cost, smooth low-speed FOC and a hollow shaft that holds the encoder magnet.
 - The driver PCB mounts on the back of the motor.

@@ -9,6 +9,7 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 - **0.16–0.53° backlash** (≈ 10–32 arcmin, depending on output angle) from a printed PETG cycloidal stage
 - **20 kHz FOC** in the ADC interrupt: 34 µs worst case of a 50 µs period
 - Current, velocity and position loops in cascade, controlled over **CAN at 1 Mbit/s** with a 250 ms dead-man timeout
+- **Impedance control** (virtual spring-damper, stiffness and damping set over CAN) with friction compensation: return error after a push down from 2.7° to 0.2°, measured at the motor encoder
 - Custom STM32G431 + DRV8316 board, from first power-up to closed-loop motor control in 4 days
 
 ---
@@ -35,7 +36,9 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 | No-load drag | 57 mA at 10 rad/s (motor) | Iq |
 | Heating | +8 °C after 5 min stalled at 0.6 A | winding resistance |
 | FOC rate / ISR time | 20 kHz / 34 µs worst case | DWT cycle counter, -O2, current PIs included |
-| Comms | CAN 2.0, 1 Mbit/s, 10 Hz telemetry | |
+| Impedance mode return error | 0.2° average (2.7° without friction compensation) | pushed ~10° and released, motor encoder ÷ 10 |
+| Impedance mode tracking | 2.2° mean error on a ±30°, 4 s sine | angle telemetry, before friction compensation |
+| Comms | CAN 2.0, 1 Mbit/s, 10 Hz status and 50 Hz angle telemetry | |
 
 
 ---
@@ -97,6 +100,14 @@ $$\omega_{target} = \text{clamp}\big(K_{pos}\,(N\,\theta_{out,target} - \theta_{
 
 The velocity PI's integrator holds a steady load, so the cascade has no steady-state position error. The output angle comes from the encoder's multi-turn count divided by the ratio (the output turns opposite to the motor).
 
+**Torque mode.** The host commands Iq directly, along with a speed limit, because with nothing to push against the motor would keep speeding up. The allowed current shrinks as the motor gets close to the limit.
+
+**Impedance mode.** The output acts like a spring and damper around a target angle. Push it away and it pushes back, let go and it returns:
+
+$$\tau = K\,(\theta_{target} - \theta_{out}) - D\,\omega_{out}, \qquad I_q = \frac{\tau}{K_{out}} + I_{comp}\,\text{clamp}\left(\frac{\theta_{target} - \theta_{out}}{0.5°},\ \pm 1\right)$$
+
+K, D and the target come over CAN. The second current term is friction compensation: near the target the spring torque is smaller than the gearbox friction, so the output would stop early. A fixed 80 mA in the spring's direction cancels most of that friction. It ramps to zero over the last 0.5° so it doesn't chatter around the target, and its direction comes from the angle error, because the sign of the speed is only noise when the output is stuck.
+
 **Safety**
 | Condition | Response |
 |---|---|
@@ -105,6 +116,8 @@ The velocity PI's integrator holds a steady load, so the cascade has no steady-s
 | Driver fault (nFAULT) | latched stop in the interrupt |
 | Encoder read fails 20× in a row | driver off |
 | Supply outside 8–20 V at boot | motor never starts (waits for USB-PD to settle first) |
+| Calibration offset more than 0.5 rad from the known-good value at boot | motor never starts |
+| Speed more than 10 rad/s over the target for 100 ms (runaway) | driver off |
 | No valid CAN command for 250 ms | coast to zero current |
 | Firmware hang | independent watchdog |
 
@@ -120,16 +133,22 @@ Every stop blinks its own code on the status LED, so the cause is visible withou
 
 | ID | Bytes | Content |
 |---|---|---|
-| `0x201` host → actuator | [0] | mode: 0 stop, 1 velocity, 2 position |
-| | [1–2] | mode 1: motor velocity, int16, 0.01 rad/s · mode 2: output angle, int16, 0.01° (±180°) |
-| | [3–4] | mode 2: max motor speed, int16, 0.01 rad/s |
+| `0x201` host → actuator | [0] | mode: 0 stop, 1 velocity, 2 position, 3 torque, 4 impedance |
+| | [1–2] | mode 1: motor velocity, int16, 0.01 rad/s · modes 2 and 4: output angle, int16, 0.01° (±180°) · mode 3: Iq, int16, 1 mA (±0.6 A) |
+| | [3–4] | modes 2 and 3: max motor speed, int16, 0.01 rad/s · mode 4: stiffness K, int16, 0.001 N·m/rad (max 5) |
+| | [5–6] | mode 4: damping D, int16, 0.0001 N·m·s/rad (max 0.15) |
 | `0x701` actuator → host, every 100 ms | | counter, state (stopped / running / timeout), velocity, velocity target, Iq (mA) |
+| `0x702` actuator → host, every 20 ms | [0] | counter |
+| | [1] | mode |
+| | [2–5] | output angle, int32, 0.01° (an int16 would overflow after about one turn) |
+| | [6–7] | Iq, int16, mA |
 
-Multi-byte fields are little-endian. Speeds are clamped to ±30 rad/s in firmware; a position frame with zero speed is ignored.
+Multi-byte fields are little-endian. Speeds are clamped to ±30 rad/s in firmware; a position or torque frame with zero speed, or an impedance frame with negative K or D, is ignored.
 
 - `host/velocity_cmd.py` runs a scripted speed sequence: 10.17 ± 0.38 rad/s on a 10 rad/s command, new target reached within one heartbeat, 0 frames lost.
 - `host/position_cmd.py` takes angles at a prompt. A background thread keeps re-sending the current command every 50 ms, so the board never times out while the script waits for input.
-- Both send a stop from a `finally` block (quit, Ctrl+C or a crash); a pulled cable trips the 250 ms timeout.
+- `host/torque_cmd.py` takes a current in mA, and `host/impedance_cmd.py` takes a target angle, K and D.
+- All of them send a stop from a `finally` block (quit, Ctrl+C or a crash); a pulled cable trips the 250 ms timeout.
 
 ---
 
@@ -161,6 +180,26 @@ All five points sit within 3 % of one line, and a line fitted to the 0.3–0.6 A
 
 **Backdrive.** Motor unpowered, weights hung on the arm at 80 mm until the output turned. It is backdrivable in both directions at about 0.06 N·m (75 g), 11 % of peak torque. Once per motor turn (10 times per output turn) there is a tight spot that needs about 0.09 N·m (115 g) to pass, so the extra friction comes from a part turning with the motor (cams or their bearings), not the output side. For comparison, a machined 10:1 cycloidal quasi-direct drive with a much stronger motor backdrives at about 2 % of peak; the gap here is mostly the gimbal motor's low peak torque, printed-gear friction and motor cogging.
 
+<img src="docs/img/impedance_demo.gif" width="300" alt="Arm pushed away by hand in impedance mode, springing back to its target when released">
+
+*Impedance mode: pushed away by hand and released, it springs back to the target from both sides (real time).*
+
+**Impedance mode: return error.** Output pushed about 10° away from the target by hand and released. The table shows the average angle where it stops, with 4–6 separate releases per side:
+
+| K (N·m/rad) | D (N·m·s/rad) | No compensation, + / − side | 80 mA compensation, + / − side |
+|---|---|---|---|
+| 0.5 | 0.03 | 3.50° / 4.77° | 0.21° / 0.11° |
+| 1 | 0.05 | 2.25° / 3.07° | 0.21° / 0.21° |
+| 2 | 0.07 | 1.37° / 1.49° | 0.22° / 0.17° |
+
+The average error drops from 2.7° to 0.2°, with no chatter, and it also settled cleanly around targets of 20°, 45° and −30°. Angles come from the motor encoder ÷ 10, so gearbox backlash isn't included.
+
+**Impedance mode: tracking.** Following a ±30° sine with a 4 s period, sent over CAN at K = 2, D = 0.07, before friction compensation was added: 2.2° mean error, 3.8° worst, and the output lags the target by about 70 ms.
+
+![Impedance mode following a moving target](docs/img/impedance_tracking_plot.jpg)
+
+Both tests were done after loosening the front housing slightly, where no-load drag is 69 ± 20 mA at 10 rad/s instead of the 57 mA in the specs.
+
 **Heating.** The motor is fully enclosed, so temperature comes from winding resistance (copper +0.39 %/°C, from the drift in Vq at constant Iq): +8 °C after 5 min stalled at 0.6 A, τ ≈ 13 min, steady state ≈ +25 °C.
 
 ![Motor heating](docs/img/heating.png)
@@ -184,7 +223,7 @@ $$\eta = \frac{K_{out}}{10\,K_t} \approx 65\text{–}70\ \%$$
 
   ![Gearbox drag](docs/img/gearbox_drag.png)
 - **"1.0 A" torque points that were never at 1.0 A.** Checking the Iq plateau in every log showed the pushes ended while the velocity integrator was still ramping, and a second 3 V voltage clamp inside the FOC class capped current near 0.9 A ($V \approx 0.23 + R\,I$ at stall). Longer pushes with both clamps raised gave clean points that fall on one line.
-- **Runaway after a bad calibration.** If the rotor is bumped during the 1 s boot alignment, the electrical offset is wrong, torque flips sign and the motor runs away until the over-current trip. Procedure fix now; firmware guards are planned (below).
+- **Runaway after a bad calibration.** If the rotor is bumped during the 1 s boot alignment, the electrical offset is wrong, torque flips sign and the motor runs away until the over-current trip. Two firmware guards now catch it: the boot offset must be within 0.5 rad of the known-good 3.49 rad (5 resets gave 3.44–3.54), and the driver turns off if the speed stays 10 rad/s over the target for 100 ms. I tested the second one by adding π to the offset on purpose, which reverses the torque.
 
 ---
 
@@ -193,7 +232,7 @@ $$\eta = \frac{K_{out}}{10\,K_t} \approx 65\text{–}70\ \%$$
 The goal was to build an actuator end to end and learn every part of it (mechanical, PCB, firmware, controls, comms, test), not to build the strongest joint. Torque is limited by the gimbal motor.
 
 - Higher-torque motor.
-- Firmware guards: reject a calibration offset far from the known-good value; stop if velocity exceeds the target by 10 rad/s for 100 ms.
+- Friction compensation is one fixed current, tuned for this gearbox at its current screw setting. Friction changes with angle, load and assembly, so a measured friction map would hold up better.
 - Faster current loop (ωc ≈ 2π·1 kHz) after scoping the ADC trigger point.
 - PCB rev 2 (debug header, fixes from bring-up).
 - Second actuator → 2-DOF arm over CAN.
@@ -218,7 +257,7 @@ Raw test logs are in [`docs/data`](docs/data): the CAN heartbeat log of every ru
 
 1. Build and flash `firmware/board_fw` with STM32CubeIDE over SWD.
 2. Power the board from 12–15 V with the output free; it calibrates for ~1 s at boot. Don't touch the output during calibration.
-3. Connect a slcan-compatible USB-CAN adapter, set `CHANNEL` in the host script, then run `py velocity_cmd.py` or `py position_cmd.py` from `host/`.
+3. Connect a slcan-compatible USB-CAN adapter, set `CHANNEL` in the host script, then run `py velocity_cmd.py`, `py position_cmd.py`, `py torque_cmd.py` or `py impedance_cmd.py` from `host/`.
 
 ## License
 

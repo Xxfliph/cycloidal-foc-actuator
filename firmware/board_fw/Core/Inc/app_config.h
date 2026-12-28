@@ -50,6 +50,8 @@ static constexpr float CURRENT_DT = 0.00005f;
 static constexpr float VEL_KP = 0.03f;
 static constexpr float VEL_KI = 0.6f;
 static constexpr float VEL_IQ_LIMIT = 0.6f;
+static constexpr float FRICTION_COMP_IQ = 0.08f;
+static constexpr float FRICTION_BAND_DEG = 0.5f;
 
 //Limits
 static constexpr float MAX_TARGET_VEL = 30.0f;  // rad/s, clamp for a bad command

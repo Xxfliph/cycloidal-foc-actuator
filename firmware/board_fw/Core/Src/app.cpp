@@ -852,7 +852,19 @@ void app_main() {
 							float outSpeed = OUTPUT_DIR*speed/GEAR_RATIO; //rad/s
 							float angleError = cmdAngle*DEG_TO_RAD - outAngle;
 							float torque = cmdK * angleError - cmdD*outSpeed;
-							iq = OUTPUT_DIR*torque/KT_OUT;
+							float frictionIq = 0.0f;
+							if (cmdK > 0) {
+								float scale = angleError/(FRICTION_BAND_DEG*DEG_TO_RAD);
+								if (scale > 1) {
+									scale = 1;
+								}
+								else if (scale < -1) {
+									scale = -1;
+								}
+								frictionIq = FRICTION_COMP_IQ*scale;
+							}
+							
+							iq = OUTPUT_DIR*(torque/KT_OUT+frictionIq);
 						}
 
 						if (iq > iqMax) {

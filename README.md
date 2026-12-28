@@ -27,7 +27,7 @@ A 10:1 cycloidal-drive BLDC actuator built end to end: 3D-printed gearbox, custo
 | Torque vs current | linear from 0.3 to 1.2 A (within 3 %) | 5 scale points |
 | Output torque constant | 0.47–0.49 N·m/A | fit |
 | Motor torque constant | 0.067 N·m/A | back-EMF |
-| Gearbox efficiency | 65–70 % at working loads | $K_{out} / (10\,K_t)$ |
+| Gearbox efficiency | 65–70 % at working loads | $K_{out} / (10 K_t)$ |
 | Backlash | 0.16–0.53° (typically 0.3–0.4°), varies with output angle | motor holding, rod tip pushed each way at 525 mm, calipers |
 | Repeatability | ≈ 0.1° | 10 returns, pencil marks at 525 mm |
 | Backdrive torque | ≈ 0.06 N·m (0.09 N·m at tight spots) | weights on the 80 mm arm, motor unpowered |
@@ -88,7 +88,7 @@ C++ on ST HAL, written from scratch (`firmware/board_fw`).
 
 **Gains from measurement.** The GM3506 has no published inductance, so I measured it in-system: freeze the electrical angle, step the d-axis voltage, capture the current every 50 µs and fit the exponential (τ = 85 µs → L = 0.24 mH, R = 2.8 Ω). The current PI then cancels the motor pole:
 
-$$K_p = L\,\omega_c, \qquad K_i = R\,\omega_c, \qquad \omega_c = 2\pi \cdot 300\ \text{Hz}$$
+$$K_p = L \omega_c, \qquad K_i = R \omega_c, \qquad \omega_c = 2\pi \cdot 300\ \text{Hz}$$
 
 Result: Iq holds a 50 mA target at 50.5 mA, both free-running and stalled.
 
@@ -96,7 +96,7 @@ Result: Iq holds a 50 mA target at 50.5 mA, both free-running and stalled.
 
 **Outer loops (1 kHz).** A velocity PI sets the Iq target. In position mode, a P loop on the output angle sets the velocity target, clamped to a commanded max speed:
 
-$$\omega_{target} = \text{clamp}\big(K_{pos}\,(N\,\theta_{out,target} - \theta_{motor}),\ \pm\omega_{max}\big), \qquad K_{pos} = 10\ \text{s}^{-1},\ N = 10$$
+$$\omega_{target} = \text{clamp}\big(K_{pos} (N \theta_{out,target} - \theta_{motor}),\ \pm\omega_{max}\big), \qquad K_{pos} = 10\ \text{s}^{-1},\ N = 10$$
 
 The velocity PI's integrator holds a steady load, so the cascade has no steady-state position error. The output angle comes from the encoder's multi-turn count divided by the ratio (the output turns opposite to the motor).
 
@@ -104,7 +104,7 @@ The velocity PI's integrator holds a steady load, so the cascade has no steady-s
 
 **Impedance mode.** The output acts like a spring and damper around a target angle. Push it away and it pushes back, let go and it returns:
 
-$$\tau = K\,(\theta_{target} - \theta_{out}) - D\,\omega_{out}, \qquad I_q = \frac{\tau}{K_{out}} + I_{comp}\,\text{clamp}\left(\frac{\theta_{target} - \theta_{out}}{0.5°},\ \pm 1\right)$$
+$$\tau = K (\theta_{target} - \theta_{out}) - D \omega_{out}, \qquad I_q = \frac{\tau}{K_{out}} + I_{comp} \cdot \text{clamp}\left(\frac{\theta_{target} - \theta_{out}}{0.5°},\ \pm 1\right)$$
 
 K, D and the target come over CAN. The second current term is friction compensation: near the target the spring torque is smaller than the gearbox friction, so the output would stop early. A fixed 80 mA in the spring's direction cancels most of that friction. It ramps to zero over the last 0.5° so it doesn't chatter around the target, and its direction comes from the angle error, because the sign of the speed is only noise when the output is stuck.
 
@@ -158,7 +158,7 @@ Multi-byte fields are little-endian. Speeds are clamped to ±30 rad/s in firmwar
 
 ![Torque vs current](docs/img/torque_vs_current.png)
 
-$$\tau_{out} \approx 0.49\,(I_q - 0.11\ \text{A})\ \text{N}\cdot\text{m}$$
+$$\tau_{out} \approx 0.49 (I_q - 0.11\ \text{A})\ \text{N}\cdot\text{m}$$
 
 All five points sit within 3 % of one line, and a line fitted to the 0.3–0.6 A points alone predicts the later 1.0 A and 1.2 A points within 1 %. The current offset is gearbox friction.
 
@@ -204,9 +204,9 @@ Both tests were done after loosening the front housing slightly, where no-load d
 
 ![Motor heating](docs/img/heating.png)
 
-**Back-EMF.** Averaged Vq/Iq from the telemetry fits $V_q = 0.23\ \text{V} + R\,I_q + K_e\,\omega$ with $K_e = 0.0446$ V·s/rad → $K_t = 0.067$ N·m/A, so gearbox efficiency is
+**Back-EMF.** Averaged Vq/Iq from the telemetry fits $V_q = 0.23\ \text{V} + R I_q + K_e \omega$ with $K_e = 0.0446$ V·s/rad → $K_t = 0.067$ N·m/A, so gearbox efficiency is
 
-$$\eta = \frac{K_{out}}{10\,K_t} \approx 65\text{–}70\ \%$$
+$$\eta = \frac{K_{out}}{10 K_t} \approx 0.65\text{–}0.70$$
 
 **Compared with other printed cycloidals:** backlash, even at its worst spot, is better than typical hobby prints (~0.8–2.5°), efficiency is typical, and torque is lower because of the gimbal motor, not the gearbox.
 
@@ -222,7 +222,7 @@ $$\eta = \frac{K_{out}}{10\,K_t} \approx 65\text{–}70\ \%$$
 - **Gearbox drag depended on how hard four screws were tightened.** (chart below) Using motor current as a friction meter, I added parts one at a time, then tested each screw alone and in diagonal pairs (one tight diagonal pair alone: 130–178 mA vs 57 mA final). The seating faces weren't flat and parallel, so the housing twisted. A printed register band I'd added for radial location made no measurable difference (187 vs 186 mA), which ruled out that cause.
 
   ![Gearbox drag](docs/img/gearbox_drag.png)
-- **"1.0 A" torque points that were never at 1.0 A.** Checking the Iq plateau in every log showed the pushes ended while the velocity integrator was still ramping, and a second 3 V voltage clamp inside the FOC class capped current near 0.9 A ($V \approx 0.23 + R\,I$ at stall). Longer pushes with both clamps raised gave clean points that fall on one line.
+- **"1.0 A" torque points that were never at 1.0 A.** Checking the Iq plateau in every log showed the pushes ended while the velocity integrator was still ramping, and a second 3 V voltage clamp inside the FOC class capped current near 0.9 A ($V \approx 0.23 + R I$ at stall). Longer pushes with both clamps raised gave clean points that fall on one line.
 - **Runaway after a bad calibration.** If the rotor is bumped during the 1 s boot alignment, the electrical offset is wrong, torque flips sign and the motor runs away until the over-current trip. Two firmware guards now catch it: the boot offset must be within 0.5 rad of the known-good 3.49 rad (5 resets gave 3.44–3.54), and the driver turns off if the speed stays 10 rad/s over the target for 100 ms. I tested the second one by adding π to the offset on purpose, which reverses the torque.
 
 ---

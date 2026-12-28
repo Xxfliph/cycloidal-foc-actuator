@@ -1888,10 +1888,10 @@ It doesn't return exactly to 0 because near the target the spring torque is smal
 
 **Tracking test.** Sent a moving target (±30°, 4 s period) from the laptop at K = 2, D = 0.07:
 - average error 2.2°, worst 3.8°
-- the output lags the target by 82 ms. Estimated split: 35 ms damping, 25 ms friction, 22 ms communication.
+- the output lags the target by about 71 ms (from a sine fit to the data)
 - all angles are from the motor encoder ÷ 10, so gearbox backlash isn't included
 
-![Impedance tracking](img/impedance_tracking.png)
+![Impedance tracking](img/impedance_tracking_plot.jpg)
 
 ### Mechanical
 In torque mode the output got stuck at a tight spot at 200 mA. Speed mode had been hiding it, because the speed loop just adds current until it gets through. After loosening the front housing, 80 mA keeps it turning in both directions. Drag at 10 rad/s is 69 ± 20 mA, compared with 57 ± 17 mA on the Dec 2–4 build. The backlash and torque numbers from that build need a recheck at this screw setting.
@@ -1905,3 +1905,39 @@ In torque mode the output got stuck at a tight spot at 200 mA. Speed mode had be
 - README and demo video
 - Leader-follower with board B
 - Damp only the speed difference between leader and follower, to cut the lag
+
+## Dec 28: friction compensation in impedance mode
+
+### Firmware
+**Problem.** The spring didn't bring the output all the way back to the target. Near the target the spring current is smaller than the current needed to overcome gearbox friction, so the arm stops early.
+
+**Fix.** Impedance mode now adds an extra current in the direction of the spring (`FRICTION_COMP_IQ`). It's at full strength more than 0.5° from the target (`FRICTION_BAND_DEG`) and ramps down to zero at the target, so it doesn't jump on and off and chatter. The direction comes from the angle error, not the speed, because the speed is about 0 when the arm is stuck. It's off when K = 0.
+
+**Test.** Pushed the arm about 10° away, let go and read where it stopped. Each number is the average of 4–6 releases, all in one session without touching the housing screws:
+
+| K (N·m/rad) | D (N·m·s/rad) | Side | Off | 60 mA | 80 mA |
+|---|---|---|---|---|---|
+| 0.5 | 0.03 | + | 3.50° | 1.23° | 0.21° |
+| 0.5 | 0.03 | − | 4.77° | 1.50° | 0.11° |
+| 1 | 0.05 | + | 2.25° | 0.78° | 0.21° |
+| 1 | 0.05 | − | 3.07° | 1.42° | 0.21° |
+| 2 | 0.07 | + | 1.37° | 0.66° | 0.22° |
+| 2 | 0.07 | − | 1.49° | 0.55° | 0.17° |
+| Average | | | 2.74° | 1.02° | 0.19° |
+
+- Kept 80 mA. No buzzing, rocking or creeping, and it also settles at 20°, 45° and −30°.
+- With K = 0 the arm stays where I leave it, so the compensation really is off.
+- The angles are from the motor encoder ÷ 10, so gearbox backlash isn't included.
+- With compensation off, the arm stopped further out than on Dec 22. I don't know why yet, so I only compare numbers from the same session.
+
+### Docs
+README updated with torque and impedance mode, the angle frame, the safety guards, the friction compensation results and a GIF of the arm springing back.
+
+### What went wrong
+- My first version divided by the band in degrees and then multiplied by `DEG_TO_RAD`, instead of dividing by the band in radians. It would have built fine and done almost nothing. Fixed with brackets.
+- While setting up the GIF the arm stopped pushing back and the script printed `None`. The board was fine: a CAN wire had come out of the screw terminal on the USB-CAN bridge.
+
+### Next
+- Restart CAN automatically if the controller shuts itself off after a wiring fault
+- Repeat the tracking test with friction compensation on
+- Leader-follower with board B
